@@ -33,6 +33,12 @@ const STABLE: Duration = Duration::from_secs(60);
 /// Each reconnect creates a subscription on the camera, which keeps it for
 /// its whole lifetime even when the connection dropped: Tapo allows only a
 /// few and then refuses everything (HTTP 400, `error_code -40210`).
+/// A failed pull on a subscription that already delivered is tried again
+/// this many times, this far apart, before the subscription is dropped:
+/// one timed-out or refused pull (Wi-Fi hiccup, a busy camera) must not
+/// cost a new subscription, which one-slot cameras (Tapo) may refuse.
+const PULL_RESUMES: u32 = 2;
+const PULL_RESUME_PAUSE: Duration = Duration::from_secs(3);
 const RETRY_FIRST: Duration = Duration::from_secs(10);
 const RETRY_MAX: Duration = Duration::from_secs(300);
 
@@ -265,6 +271,7 @@ async fn run(deps: Deps, id: String, open: Open, mut stop: Stop) {
 async fn pull_until_error(deps: &Deps, id: &str, sub: &Subscription, state: &mut Detections, open: &Open, recovering: bool) -> (String, Option<Duration>) {
     let mut renew_at = Instant::now() + renew_after(sub.lease());
     let mut first_ok: Option<Instant> = None;
+    let mut failed = 0u32;
     loop {
         let delivered = first_ok.map(|t| t.elapsed());
         if Instant::now() >= renew_at {
@@ -280,6 +287,10 @@ async fn pull_until_error(deps: &Deps, id: &str, sub: &Subscription, state: &mut
                 if first_ok.is_none() && recovering {
                     tracing::info!(camera = %id, "ONVIF events connected");
                 }
+                if failed > 0 {
+                    tracing::info!(camera = %id, "ONVIF events resumed on the same subscription");
+                    failed = 0;
+                }
                 first_ok.get_or_insert(started);
                 deps.delivering.set(id);
                 deps.links.delivered(id);
@@ -292,9 +303,20 @@ async fn pull_until_error(deps: &Deps, id: &str, sub: &Subscription, state: &mut
                     tokio::time::sleep(rest).await;
                 }
             }
+            Err(e) if resume(delivered.is_some(), failed) => {
+                failed += 1;
+                tracing::info!(camera = %id, try_again = failed, "ONVIF pull failed, trying again on the same subscription: {e}");
+                tokio::time::sleep(PULL_RESUME_PAUSE).await;
+            }
             Err(e) => return (e, delivered),
         }
     }
+}
+
+/// Try a failed pull again? Only on a subscription that has delivered (a
+/// camera that never did is refusing, not hiccuping), and only a few times.
+fn resume(has_delivered: bool, failed_in_a_row: u32) -> bool {
+    has_delivered && failed_in_a_row < PULL_RESUMES
 }
 
 /// Turn one notification into bus transitions (per event type, so several
@@ -372,6 +394,14 @@ mod tests {
         let (stop, mut stopped) = tokio::sync::watch::channel(false);
         drop(stop); // the watchers map let go of it
         assert_eq!(super::unless_stopped(&mut stopped, std::future::pending::<()>()).await, None);
+    }
+
+    #[test]
+    fn a_failed_pull_is_retried_only_on_a_delivering_subscription() {
+        assert!(!super::resume(false, 0), "never delivered: re-subscribe at once");
+        assert!(super::resume(true, 0));
+        assert!(super::resume(true, super::PULL_RESUMES - 1));
+        assert!(!super::resume(true, super::PULL_RESUMES), "gave up: re-subscribe");
     }
 
     #[test]
