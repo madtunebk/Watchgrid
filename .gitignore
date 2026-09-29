@@ -14,3 +14,5 @@ watchgrid.env
 *.sql.gz
 /*.txt
 /suggestion/
+# Experiments (own Cargo projects, outside the workspace); never published.
+/lab/
