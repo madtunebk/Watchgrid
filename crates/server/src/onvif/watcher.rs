@@ -50,6 +50,29 @@ pub struct Deps {
     pub links: Arc<super::OnvifLinks>,
     /// Where detections go (combined with software detection's).
     pub detections: Arc<Combined>,
+    /// Cameras whose events are being pulled right now, and since when.
+    pub delivering: Arc<Delivering>,
+}
+
+/// Which cameras' event subscriptions deliver right now. Test ONVIF asks
+/// here before subscribing: many cameras (Tapo) allow one subscription
+/// only, and while this watcher holds it a second one is refused — the
+/// test would wrongly report that events don't arrive.
+#[derive(Default)]
+pub struct Delivering(Mutex<HashMap<String, chrono::DateTime<Utc>>>);
+
+impl Delivering {
+    fn set(&self, id: &str) {
+        self.0.lock().expect("delivering lock").entry(id.to_string()).or_insert_with(Utc::now);
+    }
+
+    fn clear(&self, id: &str) {
+        self.0.lock().expect("delivering lock").remove(id);
+    }
+
+    pub fn since(&self, id: &str) -> Option<chrono::DateTime<Utc>> {
+        self.0.lock().expect("delivering lock").get(id).copied()
+    }
 }
 
 /// Detection types in progress per camera, shared with its task so a
@@ -79,6 +102,11 @@ impl Watchers {
     /// Shared with software motion detection (it stands in while failing).
     pub fn links(&self) -> Arc<super::OnvifLinks> {
         self.deps.links.clone()
+    }
+
+    /// Since when this camera's events have been pulled without a break.
+    pub fn delivering_since(&self, id: &str) -> Option<chrono::DateTime<Utc>> {
+        self.deps.delivering.since(id)
     }
 
     /// Shared with software motion detection: one combined state per camera.
@@ -204,7 +232,9 @@ async fn run(deps: Deps, id: String, open: Open, mut stop: Stop) {
                 // Only a working pull counts as connected: some cameras
                 // accept the subscription but then refuse to deliver.
                 let pulling = pull_until_error(&deps, &id, &sub, &mut state, &open, attempt > 0);
-                let Some((reason, delivered)) = unless_stopped(&mut stop, pulling).await else {
+                let pulled = unless_stopped(&mut stop, pulling).await;
+                deps.delivering.clear(&id);
+                let Some((reason, delivered)) = pulled else {
                     // Settings saved or camera removed: free its slot now.
                     let _ = tokio::time::timeout(UNSUBSCRIBE_LIMIT, sub.unsubscribe()).await;
                     return;
@@ -251,6 +281,7 @@ async fn pull_until_error(deps: &Deps, id: &str, sub: &Subscription, state: &mut
                     tracing::info!(camera = %id, "ONVIF events connected");
                 }
                 first_ok.get_or_insert(started);
+                deps.delivering.set(id);
                 deps.links.delivered(id);
                 for n in list {
                     apply(deps, id, state, &n);
@@ -313,6 +344,7 @@ mod tests {
             credentials: Arc::new(crate::credentials::CredentialStore::from_key(&[1u8; 32])),
             bus: crate::bus::Bus::new(),
             links: Arc::default(),
+            delivering: Arc::default(),
             detections: Arc::new(crate::motion::Detections::new(crate::bus::Bus::new(), Arc::new(crate::live::LiveRegistry::default()))),
         };
         let watchers = super::Watchers::inert(deps);
@@ -367,6 +399,7 @@ mod tests {
             credentials: Arc::new(CredentialStore::from_key(&[1u8; 32])),
             bus: bus.clone(),
             links: Arc::default(),
+            delivering: Arc::default(),
             detections: combined.clone(),
         };
         let watchers = Watchers::inert(deps);
@@ -390,6 +423,7 @@ mod tests {
             credentials: Arc::new(CredentialStore::from_key(&[1u8; 32])),
             bus: bus.clone(),
             links: Arc::default(),
+            delivering: Arc::default(),
             detections: Arc::new(Combined::new(bus, Arc::new(LiveRegistry::default()))),
         };
         let ruled = |rule: &str, op: &str, on: Option<bool>| Notification {
@@ -417,6 +451,7 @@ mod tests {
             credentials: Arc::new(CredentialStore::from_key(&[1u8; 32])),
             bus: bus.clone(),
             links: Arc::default(),
+            delivering: Arc::default(),
             detections: Arc::new(Combined::new(bus, Arc::new(LiveRegistry::default()))),
         };
         let mut s = Detections::default();
@@ -440,6 +475,7 @@ mod tests {
             credentials: Arc::new(CredentialStore::from_key(&[1u8; 32])),
             bus: bus.clone(),
             links: Arc::default(),
+            delivering: Arc::default(),
             detections: Arc::new(Combined::new(bus, Arc::new(LiveRegistry::default()))),
         };
         let mut s = Detections::default();
@@ -458,6 +494,7 @@ mod tests {
             credentials: Arc::new(CredentialStore::from_key(&[1u8; 32])),
             bus: bus.clone(),
             links: Arc::default(),
+            delivering: Arc::default(),
             detections: Arc::new(Combined::new(bus, Arc::new(LiveRegistry::default()))),
         };
         let mut s = Detections { motion: false, ..Detections::default() };

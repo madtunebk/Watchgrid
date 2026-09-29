@@ -12,14 +12,17 @@ use super::{topics, xml};
 const DEVICE: &str = "http://www.onvif.org/ver10/device/wsdl";
 const EVENTS: &str = "http://www.onvif.org/ver10/events/wsdl";
 
-pub async fn probe(url: &str, username: &str, password: Option<String>) -> OnvifProbe {
-    match run(url, username, password).await {
+/// `delivering_since`: this camera's events are already pulled by
+/// Watchgrid; the delivery test then reports that instead of opening a
+/// second subscription (which one-subscription cameras refuse).
+pub async fn probe(url: &str, username: &str, password: Option<String>, delivering_since: Option<chrono::DateTime<chrono::Utc>>) -> OnvifProbe {
+    match run(url, username, password, delivering_since).await {
         Ok(p) => p,
         Err(message) => OnvifProbe { ok: false, message, event_topics: vec![], detections: vec![], delivery: None },
     }
 }
 
-async fn run(url: &str, username: &str, password: Option<String>) -> Result<OnvifProbe, String> {
+async fn run(url: &str, username: &str, password: Option<String>, delivering_since: Option<chrono::DateTime<chrono::Utc>>) -> Result<OnvifProbe, String> {
     let url = Url::parse(url.trim()).map_err(|_| "enter the device service URL, e.g. http://192.168.1.20/onvif/device_service".to_string())?;
     let mut client = Client::new(url.clone(), username.to_string(), password.clone());
     client.sync_clock().await;
@@ -37,8 +40,21 @@ async fn run(url: &str, username: &str, password: Option<String>) -> Result<Onvi
     let event_topics = xml::topics(&props);
     let detections = topics::detections(&event_topics);
     let message = if event_topics.is_empty() { format!("{device}{firmware} — the camera lists no event topics") } else { format!("{device}{firmware} — {} event topics", event_topics.len()) };
-    let delivery = Some(delivery(url.as_str(), username, password).await);
+    let delivery = Some(match delivering_since {
+        Some(since) => already_delivering(since, chrono::Utc::now()),
+        None => delivery(url.as_str(), username, password).await,
+    });
     Ok(OnvifProbe { ok: true, message, event_topics, detections, delivery })
+}
+
+fn already_delivering(since: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> EventDelivery {
+    let mins = (now - since).num_minutes().max(0);
+    let how_long = match mins {
+        0 => "under a minute".to_string(),
+        1 => "1 minute".to_string(),
+        m => format!("{m} minutes"),
+    };
+    EventDelivery { ok: true, message: format!("Events arrive: Watchgrid has been receiving this camera's events for {how_long}. No test subscription was made — many cameras allow only one.") }
 }
 
 /// Pulls that must succeed in a row (the first alone can pass by luck).
@@ -88,8 +104,17 @@ pub fn rebase(advertised: &Url, reached: &Url) -> Url {
 
 #[cfg(test)]
 mod tests {
-    use super::rebase;
+    use super::{already_delivering, rebase};
     use url::Url;
+
+    #[test]
+    fn a_camera_already_delivering_is_reported_without_subscribing() {
+        let since = chrono::Utc::now();
+        let d = already_delivering(since, since + chrono::Duration::minutes(42));
+        assert!(d.ok);
+        assert!(d.message.contains("42 minutes"), "{}", d.message);
+        assert!(already_delivering(since, since).message.contains("under a minute"));
+    }
 
     #[test]
     fn advertised_addresses_use_the_reachable_host() {

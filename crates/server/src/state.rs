@@ -56,7 +56,7 @@ impl AppState {
         let credentials = Arc::new(credentials);
         let hub = Arc::new(MediaHub::new(db.clone(), credentials.clone()));
         let deps = Deps { db: db.clone(), credentials, live: Arc::new(LiveRegistry::default()), bus: Bus::new(), hub };
-        let watch = WatchDeps { db: deps.db.clone(), credentials: deps.credentials.clone(), bus: deps.bus.clone(), links: Arc::default(), detections: Arc::new(motion::Detections::new(deps.bus.clone(), deps.live.clone())) };
+        let watch = WatchDeps { db: deps.db.clone(), credentials: deps.credentials.clone(), bus: deps.bus.clone(), links: Arc::default(), delivering: Arc::default(), detections: Arc::new(motion::Detections::new(deps.bus.clone(), deps.live.clone())) };
         Self::with_supervisor(Supervisor::new(deps.clone()), Watchers::new(watch), deps, recordings_dir, true)
     }
 
@@ -66,7 +66,7 @@ impl AppState {
         let credentials = Arc::new(credentials);
         let hub = Arc::new(MediaHub::new(db.clone(), credentials.clone()));
         let deps = Deps { db, credentials, live: Arc::new(LiveRegistry::default()), bus: Bus::new(), hub };
-        let watch = WatchDeps { db: deps.db.clone(), credentials: deps.credentials.clone(), bus: deps.bus.clone(), links: Arc::default(), detections: Arc::new(motion::Detections::new(deps.bus.clone(), deps.live.clone())) };
+        let watch = WatchDeps { db: deps.db.clone(), credentials: deps.credentials.clone(), bus: deps.bus.clone(), links: Arc::default(), delivering: Arc::default(), detections: Arc::new(motion::Detections::new(deps.bus.clone(), deps.live.clone())) };
         Self::with_supervisor(Supervisor::inert(deps.clone()), Watchers::inert(watch), deps, std::env::temp_dir().join("watchgrid-test-recordings"), false)
     }
 

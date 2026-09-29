@@ -184,7 +184,7 @@ async fn probe_onvif(id: &str, url_override: Option<&str>) -> Result<(), String>
     let (user, password) = cameras::stored_onvif_login(&state, &onvif.url).await.map_err(|_| "cannot read the ONVIF credentials".to_string())?.unwrap_or_default();
     let url = url_override.unwrap_or(&onvif.url);
     println!("{} — {url} (user {})", camera.name, if user.is_empty() { "(none)" } else { &user });
-    let p = onvif::probe(url, &user, password).await;
+    let p = onvif::probe(url, &user, password, None).await;
     println!("  {}: {}", if p.ok { "ok" } else { "FAILED" }, p.message);
     for t in &p.event_topics {
         println!("  topic: {t}");

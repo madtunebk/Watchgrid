@@ -119,5 +119,10 @@ pub async fn onvif(state: &AppState, config: OnvifConfig) -> ApiResult<OnvifProb
         }
         password = stored_pw;
     }
-    Ok(crate::onvif::probe(&url, &username, password).await)
+    // The saved camera with this address, if Watchgrid already pulls its events.
+    let delivering = match super::repo::onvif_by_url(&state.db, &url).await? {
+        Some((id, ..)) => state.onvif.delivering_since(&id),
+        None => None,
+    };
+    Ok(crate::onvif::probe(&url, &username, password, delivering).await)
 }
