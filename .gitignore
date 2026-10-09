@@ -16,3 +16,5 @@ watchgrid.env
 /suggestion/
 # Experiments (own Cargo projects, outside the workspace); never published.
 /lab/
+# Local notes for Claude Code; not part of the project.
+CLAUDE.md
