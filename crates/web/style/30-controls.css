@@ -68,6 +68,8 @@
   animation: pop-in 0.12s ease-out;
 }
 @keyframes pop-in { from { opacity: 0; transform: translateY(-0.2667rem); } }
+.popover--up { top: auto; bottom: calc(100% + 0.4rem); animation-name: pop-in-up; }
+@keyframes pop-in-up { from { opacity: 0; transform: translateY(0.2667rem); } }
 
 .popover__head {
   display: flex; align-items: center; justify-content: space-between;
