@@ -16,5 +16,7 @@ watchgrid.env
 /suggestion/
 # Experiments (own Cargo projects, outside the workspace); never published.
 /lab/
-# Local notes for Claude Code; not part of the project.
+# Local notes for AI assistants; not part of the project.
 CLAUDE.md
+AGENTS.md
+GEMINI.md
