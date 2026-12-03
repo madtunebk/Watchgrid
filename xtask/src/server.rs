@@ -98,36 +98,46 @@ fn handle(mut stream: TcpStream, build_id: &Mutex<String>, api: Option<&str>) ->
     let target = parts.next().unwrap_or("/");
     let path = target.split(['?', '#']).next().unwrap_or("/");
 
-    if method != "GET" && method != "HEAD" {
-        return respond(&mut stream, 405, "text/plain", b"method not allowed");
+    let head_only = method == "HEAD";
+    if method != "GET" && !head_only {
+        return respond(&mut stream, 405, "text/plain", b"method not allowed", false);
     }
 
     if path == "/__viewports" {
-        return respond(&mut stream, 200, "text/html; charset=utf-8", VIEWPORTS.as_bytes());
+        return respond(&mut stream, 200, "text/html; charset=utf-8", VIEWPORTS.as_bytes(), head_only);
     }
 
     if path == "/__build" {
         let id = build_id.lock().unwrap().clone();
-        return respond(&mut stream, 200, "text/plain", id.as_bytes());
+        return respond(&mut stream, 200, "text/plain", id.as_bytes(), head_only);
     }
 
     let dist = dist_dir();
     let file = resolve(&dist, path);
     let (file, status) = match file {
         Some(f) if f.is_file() => (f, 200),
-        // Client-side routes (no extension) fall back to the app.
-        _ if Path::new(path).extension().is_none() => (dist.join("index.html"), 200),
-        _ => return respond(&mut stream, 404, "text/plain", b"not found"),
+        // Only known static asset extensions 404 when missing; client-side
+        // routes (even those with dots in IDs like /cameras/cam.1) fall back
+        // to the SPA shell.
+        _ if !is_static_asset(path) => (dist.join("index.html"), 200),
+        _ => return respond(&mut stream, 404, "text/plain", b"not found", head_only),
     };
 
     let Ok(mut body) = fs::read(&file) else {
-        return respond(&mut stream, 503, "text/plain", b"build not ready");
+        return respond(&mut stream, 503, "text/plain", b"build not ready", head_only);
     };
     if file.file_name().is_some_and(|n| n == "index.html") {
         let html = String::from_utf8_lossy(&body).replace("</body>", &format!("{LIVE_RELOAD}</body>"));
         body = html.into_bytes();
     }
-    respond(&mut stream, status, content_type(&file), &body)
+    respond(&mut stream, status, content_type(&file), &body, head_only)
+}
+
+fn is_static_asset(path: &str) -> bool {
+    matches!(
+        Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
+        "js" | "mjs" | "wasm" | "css" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico" | "json" | "woff" | "woff2" | "map"
+    )
 }
 
 fn resolve(root: &Path, url_path: &str) -> Option<PathBuf> {
@@ -157,7 +167,7 @@ fn content_type(p: &Path) -> &'static str {
     }
 }
 
-fn respond(stream: &mut TcpStream, status: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
+fn respond(stream: &mut TcpStream, status: u16, ctype: &str, body: &[u8], head_only: bool) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         404 => "Not Found",
@@ -169,5 +179,5 @@ fn respond(stream: &mut TcpStream, status: u16, ctype: &str, body: &[u8]) -> std
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
-    stream.write_all(body)
+    if head_only { Ok(()) } else { stream.write_all(body) }
 }

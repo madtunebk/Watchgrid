@@ -12,10 +12,52 @@ D=$(command -v docker 2>/dev/null || echo /usr/local/bin/docker)
 OWNER_UID=$(stat -c %u .)
 OWNER_GID=$(stat -c %g .)
 
+url_encode() {
+    WG_VAL="$1" LC_ALL=C awk 'BEGIN {
+        for (i = 0; i < 256; i++) ord[sprintf("%c", i)] = i
+        s = ENVIRON["WG_VAL"]
+        out = ""
+        for (i = 1; i <= length(s); i++) {
+            c = substr(s, i, 1)
+            if (c ~ /^[A-Za-z0-9._~-]$/) out = out c
+            else out = out sprintf("%%%02X", ord[c])
+        }
+        printf "%s", out
+    }'
+}
+
+url_decode() {
+    WG_VAL="$1" LC_ALL=C awk 'BEGIN {
+        for (i = 0; i < 16; i++) {
+            h = substr("0123456789ABCDEF", i + 1, 1)
+            hex[h] = i; hex[tolower(h)] = i
+        }
+        s = ENVIRON["WG_VAL"]
+        out = ""
+        for (i = 1; i <= length(s); i++) {
+            c = substr(s, i, 1)
+            if (c == "%" && i + 2 <= length(s)) {
+                hi = substr(s, i + 1, 1); lo = substr(s, i + 2, 1)
+                if ((hi in hex) && (lo in hex)) {
+                    out = out sprintf("%c", hex[hi] * 16 + hex[lo])
+                    i += 2; continue
+                }
+            }
+            out = out c
+        }
+        printf "%s", out
+    }'
+}
+
 if [ -f db-password ]; then
     PW=$(cat db-password)
+    PW_URL=$(url_encode "$PW")
+elif [ -f db.env ]; then
+    PW=$(sed -n 's/^POSTGRES_PASSWORD=//p' db.env | head -1)
+    PW_URL=$(url_encode "$PW")
 elif [ -f watchgrid.env ]; then
-    PW=$(sed -n 's#^DATABASE_URL=postgres://watchgrid:\([^@]*\)@.*#\1#p' watchgrid.env)
+    PW_URL=$(sed -n 's#^DATABASE_URL=postgres://watchgrid:\([^@]*\)@.*#\1#p' watchgrid.env | head -1)
+    PW=$(url_decode "$PW_URL")
 else
     echo "missing db-password" >&2; exit 1
 fi
@@ -102,7 +144,7 @@ if [ "$BUNDLED" = 1 ]; then
     mkdir -p db
 fi
 {
-    echo "DATABASE_URL=postgres://watchgrid:$PW@$DB_HOST:$DB_PORT/watchgrid"
+    echo "DATABASE_URL=postgres://watchgrid:$PW_URL@$DB_HOST:$DB_PORT/watchgrid"
     grep -v '^DATABASE_URL=' watchgrid.env 2>/dev/null || grep -v '^DATABASE_URL=' watchgrid.env.example
 } > watchgrid.env.new
 mv watchgrid.env.new watchgrid.env
@@ -135,6 +177,7 @@ YAML
 grep -q '^COMPOSE_FILE=' .env || printf 'COMPOSE_FILE=compose.nas.yml\n' >> .env
 mkdir -p config state recordings
 chown "$OWNER_UID:$OWNER_GID" config state recordings
+chmod 700 config state
 
 # 5. Build and start.
 $D compose up -d --build

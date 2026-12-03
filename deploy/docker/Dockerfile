@@ -16,6 +16,7 @@ ENV WATCHGRID_BIND=0.0.0.0:8090 \
 # /etc/watchgrid: master key (back it up!) · /var/lib/watchgrid: state · /recordings: clips
 VOLUME ["/etc/watchgrid", "/var/lib/watchgrid", "/recordings"]
 EXPOSE 8090
+USER 65532:65532
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/bin/watchgrid"]
 CMD ["serve"]

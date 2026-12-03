@@ -29,7 +29,7 @@ ConfigurationDirectoryMode=0750
 # (drop-in watchgrid.service.d/recordings.conf).
 ProtectSystem=strict
 ReadWritePaths=/var/lib/watchgrid
-ProtectHome=read-only
+ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 NoNewPrivileges=yes

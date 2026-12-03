@@ -38,7 +38,7 @@ pub fn build(opts: &Opts) -> Result<String, String> {
     // 2. Generate JS bindings into a staging dir, then swap it in so a
     //    running server never sees a half-written dist/.
     let dist = dist_dir();
-    let staging = root().join("target/dist-staging");
+    let staging = target_dir.join("dist-staging");
     reset_dir(&staging).map_err(|e| format!("preparing {}: {e}", staging.display()))?;
 
     wasm_bindgen_cli_support::Bindgen::new()
@@ -63,7 +63,11 @@ pub fn build(opts: &Opts) -> Result<String, String> {
     copy_dir(&web.join("assets"), &staging.join("assets")).map_err(|e| format!("copying assets/: {e}"))?;
 
     let _ = fs::remove_dir_all(&dist);
-    fs::rename(&staging, &dist).map_err(|e| format!("moving build to dist/: {e}"))?;
+    if fs::rename(&staging, &dist).is_err() {
+        // CARGO_TARGET_DIR may live on a different filesystem from dist/.
+        copy_dir(&staging, &dist).map_err(|e| format!("copying build to dist/: {e}"))?;
+        let _ = fs::remove_dir_all(&staging);
+    }
 
     let wasm_size = fs::metadata(dist.join(format!("{}_bg.wasm", WEB_CRATE.replace('-', "_")))).map(|m| m.len()).unwrap_or(0);
     println!("  finished in {:.1}s → dist/ (wasm {} KiB)", started.elapsed().as_secs_f32(), wasm_size / 1024);
@@ -103,6 +107,8 @@ fn optimise_wasm(path: &Path) {
             if fs::rename(&tmp, path).is_ok() {
                 let after = fs::metadata(path).map(|m| m.len()).unwrap_or(before);
                 println!("  wasm-opt: {} KiB → {} KiB", before / 1024, after / 1024);
+            } else {
+                let _ = fs::remove_file(&tmp);
             }
         }
     }
