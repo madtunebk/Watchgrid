@@ -2,6 +2,85 @@
 
 Each version's section here becomes the notes of its GitHub Release.
 
+## v0.4.0
+
+A major security, reliability, and frontend hardening release across the entire
+stack — plus ONVIF and UI fixes found on real cameras.
+
+- **Security**
+  - Stored camera credentials are only reused when the stream host and port
+    still match the saved camera; ONVIF URL credentials are stripped and
+    encrypted instead of saved in plain text.
+  - Viewer accounts can no longer read admin-only settings (`webhook_url`),
+    export target configs, or server logs — while still being able to mark
+    their own notifications read/unread.
+  - WebSocket connections validate `Origin` against `Host`, enforce per-user
+    connection caps, and disconnect immediately when a session is revoked,
+    logged out, or disabled (with periodic DB checks).
+  - Argon2id login verification runs off the Tokio worker pool with per-IP
+    concurrency throttling, bounded rate-limiter storage, and strict
+    `X-Forwarded-For`/`X-Forwarded-Proto` handling (`get_all`, canonical IPv4).
+  - Hardened ONVIF HTTP requests against CRLF header injection, disabled
+    outbound redirects with explicit timeouts, blocked WebDAV/S3 path
+    traversal, zeroized master-key material with atomic `0600` writes,
+    bounded `.wgbackup` restore archives, and added HTTP security headers
+    (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`).
+- **Crash prevention & footage protection**
+  - Guarded panic-on-abort paths across URL parsing, export error parsing,
+    MP4/NAL/box readers, motion allocator/analyzer, thumbnails, metrics, and
+    browser clipboard/settings/export UI (including plain-HTTP LAN installs).
+  - When a recording disk fills up, clips finalize in place instead of being
+    discarded during `faststart`, retention is triggered immediately, and
+    stale `.partial/` files are cleaned up.
+  - Closed the live-playback vs. `faststart` race, preserved early-ended
+    recording error messages, clamped RFC 9110 suffix byte ranges, and
+    refreshed browser cookies on sliding session expiry.
+  - Wired `SecurityAlert` notifications so failed camera login alerts reach
+    in-app notifications and webhooks.
+- **Database, concurrency & media**
+  - Fixed PostgreSQL pool deadlocks and query storms in bulk event actions,
+    locked clip protection against concurrent deletion, moved file unlinks
+    outside DB transactions, wrapped arm/disarm in a transaction, and added
+    missing database indexes (migration `0017`).
+  - Stopped orphaned continuous/scheduled recordings on mode change, disable,
+    or delete; ordered graceful shutdown so no new clips start mid-stop.
+  - Added hard RAM/frame caps and refcounted release to `Preroll` buffers.
+  - Made software motion analysis non-blocking on Tokio workers and removed
+    redundant per-frame status reports.
+  - Fixed export startup duplicate-upload and cancellation races.
+  - Added RTSP open/stall timeouts, shared session teardown, fixed
+    `AUDIO_TRIAL` recovery, and fixed keepalive `OPTIONS`/`SET_PARAMETER`
+    oscillation in `vendor/retina`.
+- **ONVIF & cameras**
+  - Test ONVIF checks live event delivery without consuming a second
+    subscription slot; the ONVIF watcher retries failed pulls on the same
+    subscription before re-subscribing, bounds unsubscribe on shutdown, and
+    parses chunked HTTP responses properly.
+  - Connection tests use the port from the configured main stream URL instead
+    of always assuming 554.
+- **Live View & Web UI**
+  - Eliminated permanent WASM `Closure::forget()` leaks in WebSocket push,
+    visibility observers, and leave guards; cleaned up MSE event listeners,
+    bounded frame queues, and re-muted pooled `<video>` elements on release.
+  - Stopped remounting the Live View `<Grid>` every 5 seconds and `<CameraCard>`
+    on every status tick, keeping audio state, drag-and-drop, and open menus
+    intact.
+  - Menus near the bottom of the window open upwards and scroll when taller
+    than the viewport; PTZ buttons release cleanly on `pointercancel`, `blur`,
+    unmount, and keyboard controls; fixed Escape/Arrow/zoom hotkey guards.
+  - Hardened HTTP GET deduplication against cancelled requests and concurrent
+    mutations, completed missing query invalidations, gated `mod mock` out of
+    live WASM builds, and deduplicated CSS rules.
+- **Operations, Docker, systemd & CI**
+  - Added default non-root `USER` in Docker, percent-encoded DB passwords and
+    `0700` permissions on `config`/`state` in `setup.sh`, tightened
+    `ProtectHome=yes` in systemd, added HSTS + security headers in nginx,
+    enforced `cargo clippy -- -D warnings` with SHA-pinned Actions in CI,
+    and fixed `xtask` `HEAD`, dotted SPA routes, and chunked/WS proxying.
+
+Upgrading: install over v0.3.0 as usual; database migration `0017` runs
+automatically when the service starts.
+
 ## v0.3.0
 
 Much lighter on the network and the CPU, tested with 40 cameras, and a
