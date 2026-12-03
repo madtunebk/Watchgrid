@@ -17,6 +17,7 @@ mod events;
 mod exports;
 #[cfg(feature = "live-api")]
 mod http;
+#[cfg(not(feature = "live-api"))]
 mod mock;
 mod notifications;
 mod ptz;

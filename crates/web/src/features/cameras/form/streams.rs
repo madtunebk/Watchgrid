@@ -16,7 +16,7 @@ pub fn StreamsSection(draft: Draft, errors: Signal<Errors>, camera_id: Option<St
     let suggest = move |path: &str| {
         let host = draft.host.get();
         let host = host.trim();
-        if host.is_empty() { format!("rtsp://192.168.1.26:554/{path}") } else { format!("rtsp://{host}:554/{path}") }
+        if host.is_empty() { format!("rtsp://192.168.1.100:554/{path}") } else { format!("rtsp://{host}:554/{path}") }
     };
     let sub_empty = move || draft.sub_url.get().trim().is_empty();
     // With no password typed, an existing camera is tested with its stored one (server-side).

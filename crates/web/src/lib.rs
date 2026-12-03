@@ -1,11 +1,8 @@
 //! Watchgrid web UI.
 //!
 //! Client-side rendered Leptos app compiled to wasm32. All data goes through
-//! [`api`], which today is an in-memory mock and later becomes the HTTP/WebSocket
-//! client for the Rust backend. Components never touch mock data directly.
-
-// Scaffolding used by later milestone steps; remove in step 10 (architecture review).
-#![allow(dead_code)]
+//! [`api`], which serves either the in-browser mock or the Watchgrid HTTP/WS
+//! backend (`live-api`). Components never touch mock data directly.
 
 mod api;
 mod app;

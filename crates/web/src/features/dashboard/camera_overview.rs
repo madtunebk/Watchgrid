@@ -1,8 +1,10 @@
+use std::collections::HashMap;
+
 use leptos::prelude::*;
 use leptos_router::components::A;
 
 use crate::api::{ApiResult, Camera, CameraStatus};
-use crate::features::cameras::{CameraCard, render_key};
+use crate::features::cameras::{CameraCard, camera_signal};
 use crate::ui::{ErrorBox, I, Icon};
 
 /// Cards shown on the dashboard; the Cameras page lists everything.
@@ -42,6 +44,10 @@ pub fn CameraOverview(cameras: LocalResource<ApiResult<Vec<Camera>>>) -> impl In
     });
     let loaded = Memo::new(move |_| sorted.with(|s| s.as_ref().map(|r| r.as_ref().map(|_| ()).map_err(Clone::clone))));
     let shown = Memo::new(move |_| sorted.with(|s| s.as_ref().and_then(|r| r.as_ref().ok()).map(|l| l.iter().take(LIMIT).cloned().collect::<Vec<_>>()).unwrap_or_default()));
+    let shown_ids = Memo::new(move |_| shown.with(|list| list.iter().map(|c| c.id.clone()).collect::<Vec<_>>()));
+    let shown_by_id = Memo::new(move |_| {
+        shown.with(|list| list.iter().map(|c| (c.id.clone(), c.clone())).collect::<HashMap<_, _>>())
+    });
     // (hidden, of which in trouble, total); problems are sorted first, so any
     // left out are beyond the first LIMIT.
     let more = Memo::new(move |_| {
@@ -61,9 +67,17 @@ pub fn CameraOverview(cameras: LocalResource<ApiResult<Vec<Camera>>>) -> impl In
                 {move || match loaded.get() {
                     None => (0..3).map(|_| view! { <div class="cam-card cam-card--skeleton"><div class="skeleton skeleton--video"></div></div> }).collect_view().into_any(),
                     Some(Err(error)) => view! { <ErrorBox error /> }.into_any(),
-                    // Keyed: a refresh rebuilds only the cards that changed.
+                    // Keyed by camera ID so cards keep menus, dialogs and observers alive.
                     Some(Ok(())) => view! {
-                        <For each=move || shown.get() key=render_key let:camera><CameraCard camera /></For>
+                        <For each=move || shown_ids.get() key=|id| id.clone() let:id>
+                            {move || {
+                                let initial = shown_by_id.with_untracked(|m| m.get(&id).cloned());
+                                initial.map(|cam| {
+                                    let sig = camera_signal(id.clone(), shown_by_id, cam);
+                                    view! { <CameraCard camera=sig /> }
+                                })
+                            }}
+                        </For>
                         {move || {
                             let (hidden, hidden_trouble, total) = more.get();
                             (hidden > 0).then(|| view! {

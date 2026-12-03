@@ -15,4 +15,4 @@
 .capacity__advice { display: flex; flex-direction: column; gap: 0.4rem; padding-top: 0.6667rem; border-top: 1px solid var(--line); }
 .capacity__advice li { display: flex; gap: 0.5333rem; font-size: 0.8667rem; color: var(--fg); }
 .capacity__advice .icon { flex-shrink: 0; margin-top: 0.2rem; color: var(--warning); }
-.meter__fill--online { background: var(--online); }
+/* `.meter__fill--online` is defined in 32-data.css. */

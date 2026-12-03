@@ -47,9 +47,24 @@ pub fn Tile(
     };
 
 
+    let camera_id = Memo::new(move |_| camera.with(|c| c.as_ref().map(|c| c.id.clone())));
+    let last_camera = StoredValue::new(None::<Camera>);
+    let live_camera = Memo::new(move |_| {
+        if let Some(c) = camera.get() {
+            last_camera.set_value(Some(c.clone()));
+            Some(c)
+        } else {
+            last_camera.get_value()
+        }
+    });
+
     view! {
         <div class="tile" node_ref=el class:tile--flash=flash on:dblclick=move |_| on_focus.run(())>
-            {move || camera.get().map(|c| view! { <CameraPreview camera=c substream muted=muted has_audio /> })}
+            {move || camera_id.get().and_then(|_| {
+                let initial = live_camera.get_untracked()?;
+                let cam = Signal::derive(move || live_camera.get().unwrap_or_else(|| initial.clone()));
+                Some(view! { <CameraPreview camera=cam substream muted=muted has_audio /> })
+            })}
             // Single-camera view: pan / tilt arrows over the picture.
             {on_back.is_some().then(|| camera.get_untracked().map(|c| view! {
                 <div class="tile__ptz"><PtzPad camera_id=c.id compact=true /></div>
@@ -63,9 +78,11 @@ pub fn Tile(
                         <Icon icon=I::Maximize class="icon icon--sm" />
                     </button>
                 })}
-                {move || camera.get().map(|c| {
-                    let available = c.enabled && c.status == CameraStatus::Online;
-                    view! { <RecordButton camera_id=c.id recording=c.recording_active reason=c.recording_reason available compact=true /> }
+                {move || camera_id.get().map(|id| {
+                    let rec = Signal::derive(move || camera.with(|c| c.as_ref().is_some_and(|c| c.recording_active)));
+                    let reason = Signal::derive(move || camera.with(|c| c.as_ref().and_then(|c| c.recording_reason)));
+                    let available = Signal::derive(move || camera.with(|c| c.as_ref().is_some_and(|c| c.enabled && c.status == CameraStatus::Online)));
+                    view! { <RecordButton camera_id=id recording=rec reason available compact=true /> }
                 })}
                 <button class="tile__btn" title="Snapshot" aria-label="Snapshot" on:click=snapshot>
                     <Icon icon=I::Camera class="icon icon--sm" />

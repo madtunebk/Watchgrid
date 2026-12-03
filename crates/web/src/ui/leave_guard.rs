@@ -9,6 +9,11 @@ use wasm_bindgen::closure::Closure;
 
 use super::dialog::ConfirmDialog;
 
+struct GuardListeners {
+    unload: Closure<dyn Fn(web_sys::BeforeUnloadEvent)>,
+    click: Closure<dyn Fn(web_sys::MouseEvent)>,
+}
+
 /// Guards the page while `dirty` is true; removed with the component.
 #[component]
 pub fn LeaveGuard(#[prop(into)] dirty: Signal<bool>) -> impl IntoView {
@@ -18,14 +23,14 @@ pub fn LeaveGuard(#[prop(into)] dirty: Signal<bool>) -> impl IntoView {
     let navigate = use_navigate();
 
     let unload = Closure::<dyn Fn(web_sys::BeforeUnloadEvent)>::new(move |e: web_sys::BeforeUnloadEvent| {
-        if dirty.get_untracked() {
+        if dirty.try_get_untracked().unwrap_or(false) {
             e.prevent_default();
             e.set_return_value("unsaved");
         }
     });
     // Capture phase: runs before the router turns the click into navigation.
     let click = Closure::<dyn Fn(web_sys::MouseEvent)>::new(move |e: web_sys::MouseEvent| {
-        if !dirty.get_untracked() || e.default_prevented() || e.button() != 0 || e.ctrl_key() || e.meta_key() || e.shift_key() || e.alt_key() {
+        if !dirty.try_get_untracked().unwrap_or(false) || e.default_prevented() || e.button() != 0 || e.ctrl_key() || e.meta_key() || e.shift_key() || e.alt_key() {
             return;
         }
         let Some(link) = e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).and_then(|el| el.closest("a[href]").ok().flatten()) else { return };
@@ -40,22 +45,18 @@ pub fn LeaveGuard(#[prop(into)] dirty: Signal<bool>) -> impl IntoView {
         target.set_value(Some(to));
         open.set(true);
     });
-    let unload_fn: js_sys::Function = unload.as_ref().unchecked_ref::<js_sys::Function>().clone();
-    let click_fn: js_sys::Function = click.as_ref().unchecked_ref::<js_sys::Function>().clone();
     if let Some(window) = web_sys::window() {
-        let _ = window.add_event_listener_with_callback("beforeunload", &unload_fn);
-        let _ = window.add_event_listener_with_callback_and_bool("click", &click_fn, true);
+        let _ = window.add_event_listener_with_callback("beforeunload", unload.as_ref().unchecked_ref());
+        let _ = window.add_event_listener_with_callback_and_bool("click", click.as_ref().unchecked_ref(), true);
     }
-    // The closures live as long as the listeners (removed below).
-    unload.forget();
-    click.forget();
-    let listeners = StoredValue::new_local((unload_fn, click_fn));
+    let listeners = StoredValue::new_local(Some(GuardListeners { unload, click }));
     let remove = move || {
-        let Some(window) = web_sys::window() else { return };
-        listeners.with_value(|(unload, click)| {
-            let _ = window.remove_event_listener_with_callback("beforeunload", unload);
-            let _ = window.remove_event_listener_with_callback_and_bool("click", click, true);
-        });
+        if let Some(guard) = listeners.try_update_value(|slot| slot.take()).flatten()
+            && let Some(window) = web_sys::window()
+        {
+            let _ = window.remove_event_listener_with_callback("beforeunload", guard.unload.as_ref().unchecked_ref());
+            let _ = window.remove_event_listener_with_callback_and_bool("click", guard.click.as_ref().unchecked_ref(), true);
+        }
     };
     on_cleanup(remove);
 

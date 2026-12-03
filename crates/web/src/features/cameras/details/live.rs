@@ -31,18 +31,19 @@ pub fn LiveTab(#[prop(into)] camera: Signal<Camera>) -> impl IntoView {
     // The same controls as a camera opened in Live View: a bar over the
     // bottom of the picture and the pan / tilt arrows; saved positions sit
     // on the right, over the picture too (shown on hover, like the bar).
+    let cam_id = camera.with_untracked(|c| c.id.clone());
+    let rec = Signal::derive(move || camera.with(|c| c.recording_active));
+    let reason = Signal::derive(move || camera.with(|c| c.recording_reason));
+    let available = Signal::derive(move || camera.with(|c| c.enabled && c.status == CameraStatus::Online));
+
     view! {
         <div class="live-tab">
             <div class="live-stage tile" node_ref=stage>
-                {move || view! { <CameraPreview camera=camera.get() muted=muted has_audio /> }}
-                <div class="tile__ptz"><PtzPad camera_id=camera.get_untracked().id compact=true /></div>
-                <div class="tile__presets"><PtzPad camera_id=camera.get_untracked().id presets_only=true /></div>
+                <CameraPreview camera muted=muted has_audio />
+                <div class="tile__ptz"><PtzPad camera_id=cam_id.clone() compact=true /></div>
+                <div class="tile__presets"><PtzPad camera_id=cam_id.clone() presets_only=true /></div>
                 <div class="tile__controls">
-                    {move || {
-                        let c = camera.get();
-                        let available = c.enabled && c.status == CameraStatus::Online;
-                        view! { <RecordButton camera_id=c.id.clone() recording=c.recording_active reason=c.recording_reason available compact=true /> }
-                    }}
+                    <RecordButton camera_id=cam_id recording=rec reason available compact=true />
                     <button class="tile__btn" title="Snapshot" aria-label="Snapshot" on:click=take_snapshot>
                         <Icon icon=I::Camera class="icon icon--sm" />
                     </button>

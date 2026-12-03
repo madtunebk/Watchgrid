@@ -22,6 +22,7 @@ pub fn use_interval(every: Duration, f: impl Fn() + 'static) {
 }
 
 /// Local midnight of today, as UTC.
+#[cfg(not(feature = "live-api"))]
 pub fn start_of_today() -> chrono::DateTime<chrono::Utc> {
     let midnight = Local::now().date_naive().and_hms_opt(0, 0, 0).unwrap_or_default();
     midnight.and_local_timezone(Local).earliest().map(|t| t.to_utc()).unwrap_or_else(chrono::Utc::now)

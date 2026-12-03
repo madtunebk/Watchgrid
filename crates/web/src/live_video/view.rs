@@ -38,7 +38,7 @@ pub fn LiveVideo(
         el.set_muted(mute);
         if !mute {
             // Unmuting is a click: the browser allows sound now.
-            let _ = el.play();
+            super::player::play(&el);
         }
     });
     host.on_load(move |el| {

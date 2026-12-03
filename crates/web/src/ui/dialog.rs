@@ -14,7 +14,8 @@ pub fn ConfirmDialog(
     on_confirm: Callback<()>,
 ) -> impl IntoView {
     let esc = window_event_listener(ev::keydown, move |e| {
-        if e.key() == "Escape" && !busy.get_untracked() {
+        if e.key() == "Escape" && open.get_untracked() && !busy.get_untracked() {
+            e.prevent_default();
             open.set(false);
         }
     });

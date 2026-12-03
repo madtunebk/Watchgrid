@@ -29,6 +29,7 @@ pub fn set_auth_state(s: AuthState) {
 }
 
 /// Any request rejected for a missing/expired session lands here.
+#[cfg(feature = "live-api")]
 pub fn session_expired() {
     if matches!(auth_state().get_untracked(), AuthState::SignedIn(_) | AuthState::Checking) {
         set_auth_state(AuthState::SignedOut);

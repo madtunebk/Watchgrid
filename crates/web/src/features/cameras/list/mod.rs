@@ -4,11 +4,13 @@ mod filter;
 mod table;
 mod toolbar;
 
+use std::collections::HashMap;
+
 use leptos::prelude::*;
 use leptos_router::hooks::{use_navigate, use_query_map};
 
 use crate::api::{self, ApiError, Topic, use_query};
-use crate::features::cameras::render_key;
+use crate::features::cameras::camera_signal;
 use crate::features::cameras::widgets::{CameraCard, NoCameras};
 use crate::prefs;
 use crate::ui::{EmptyState, ErrorBox, I, Page, Skeleton};
@@ -76,6 +78,10 @@ pub fn CamerasPage() -> impl IntoView {
         Some(Ok(_)) => Phase::Ready,
     });
     let shown = Memo::new(move |_| cameras.get().and_then(Result::ok).map(|all| filter::apply(all, &search.get(), status.get())).unwrap_or_default());
+    let shown_ids = Memo::new(move |_| shown.with(|list| list.iter().map(|c| c.id.clone()).collect::<Vec<_>>()));
+    let shown_by_id = Memo::new(move |_| {
+        shown.with(|list| list.iter().map(|c| (c.id.clone(), c.clone())).collect::<HashMap<_, _>>())
+    });
     let none_shown = Memo::new(move |_| shown.with(Vec::is_empty));
 
     view! {
@@ -93,7 +99,15 @@ pub fn CamerasPage() -> impl IntoView {
                         (true, _) => view! { <EmptyState icon=I::Search title="No cameras match" text="Try a different search or status filter." /> }.into_any(),
                         (false, ViewMode::Grid) => view! {
                             <div class="cam-grid">
-                                <For each=move || shown.get() key=render_key let:camera><CameraCard camera /></For>
+                                <For each=move || shown_ids.get() key=|id| id.clone() let:id>
+                                    {move || {
+                                        let initial = shown_by_id.with_untracked(|m| m.get(&id).cloned());
+                                        initial.map(|cam| {
+                                            let sig = camera_signal(id.clone(), shown_by_id, cam);
+                                            view! { <CameraCard camera=sig /> }
+                                        })
+                                    }}
+                                </For>
                             </div>
                         }.into_any(),
                         (false, ViewMode::List) => view! { <CameraTable cameras=shown /> }.into_any(),

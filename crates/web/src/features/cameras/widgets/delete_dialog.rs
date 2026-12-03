@@ -9,16 +9,19 @@ use crate::ui::ConfirmDialog;
 pub fn DeleteCameraDialog(
     open: RwSignal<bool>,
     camera_id: String,
-    camera_name: String,
+    #[prop(into)] camera_name: Signal<String>,
     /// Called after a successful delete (e.g. navigate away from its page).
     #[prop(optional)]
     on_deleted: Option<Callback<()>>,
 ) -> impl IntoView {
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
-    let message = format!(
-        "\"{camera_name}\" will be removed and stop recording immediately. Existing recordings are kept until retention deletes them."
-    );
+    let message = Signal::derive(move || {
+        format!(
+            "\"{}\" will be removed and stop recording immediately. Existing recordings are kept until retention deletes them.",
+            camera_name.get()
+        )
+    });
 
     let confirm = Callback::new(move |_| {
         let id = camera_id.clone();

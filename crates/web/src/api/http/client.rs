@@ -57,9 +57,21 @@ thread_local! {
     static GENERATION: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Called before every change: later GETs don't join earlier ones.
+/// Called before and after every change: GETs started before or during a
+/// mutation can never be reused by a GET started after the mutation finishes.
 fn changing() {
-    GENERATION.with(|g| g.set(g.get() + 1));
+    GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
+}
+
+/// Removes an in-flight GET entry even if all waiters cancel/drop the future.
+struct InFlightGuard((u64, String));
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT.with(|m| {
+            m.borrow_mut().remove(&self.0);
+        });
+    }
 }
 
 /// The body of `GET path`, shared with an identical request in flight.
@@ -71,16 +83,12 @@ async fn get_text(path: &str) -> ApiResult<String> {
             .or_insert_with(|| {
                 let (key, url) = (key.clone(), url(path));
                 async move {
-                    let result = async {
-                        let resp = send(Request::get(&url), None::<&()>).await?;
-                        if !resp.ok() {
-                            return Err(failure(resp).await);
-                        }
-                        resp.text().await.map_err(unreachable)
+                    let _guard = InFlightGuard(key);
+                    let resp = send(Request::get(&url), None::<&()>).await?;
+                    if !resp.ok() {
+                        return Err(failure(resp).await);
                     }
-                    .await;
-                    IN_FLIGHT.with(|m| m.borrow_mut().remove(&key));
-                    result
+                    resp.text().await.map_err(unreachable)
                 }
                 .boxed_local()
                 .shared()
@@ -97,37 +105,67 @@ pub async fn get<T: DeserializeOwned>(path: &str) -> ApiResult<T> {
 
 pub async fn post<T: DeserializeOwned>(path: &str, body: Option<&impl Serialize>) -> ApiResult<T> {
     changing();
-    json(send(Request::post(&url(path)), body).await?).await
+    let res = match send(Request::post(&url(path)), body).await {
+        Ok(resp) => json(resp).await,
+        Err(e) => Err(e),
+    };
+    changing();
+    res
 }
 
 pub async fn put<T: DeserializeOwned>(path: &str, body: &impl Serialize) -> ApiResult<T> {
     changing();
-    json(send(Request::put(&url(path)), Some(body)).await?).await
+    let res = match send(Request::put(&url(path)), Some(body)).await {
+        Ok(resp) => json(resp).await,
+        Err(e) => Err(e),
+    };
+    changing();
+    res
 }
 
 /// POST without a body for endpoints that answer `204 No Content`.
 pub async fn post_no_content(path: &str) -> ApiResult<()> {
     changing();
-    let resp = send(Request::post(&url(path)), None::<&()>).await?;
-    if resp.ok() { Ok(()) } else { Err(failure(resp).await) }
+    let res = match send(Request::post(&url(path)), None::<&()>).await {
+        Ok(resp) if resp.ok() => Ok(()),
+        Ok(resp) => Err(failure(resp).await),
+        Err(e) => Err(e),
+    };
+    changing();
+    res
 }
 
 /// POST with a JSON body for endpoints that answer `204 No Content`.
 pub async fn post_json_no_content(path: &str, body: &impl Serialize) -> ApiResult<()> {
     changing();
-    let resp = send(Request::post(&url(path)), Some(body)).await?;
-    if resp.ok() { Ok(()) } else { Err(failure(resp).await) }
+    let res = match send(Request::post(&url(path)), Some(body)).await {
+        Ok(resp) if resp.ok() => Ok(()),
+        Ok(resp) => Err(failure(resp).await),
+        Err(e) => Err(e),
+    };
+    changing();
+    res
 }
 
 /// PUT for endpoints that answer `204 No Content`.
 pub async fn put_no_content(path: &str, body: &impl Serialize) -> ApiResult<()> {
     changing();
-    let resp = send(Request::put(&url(path)), Some(body)).await?;
-    if resp.ok() { Ok(()) } else { Err(failure(resp).await) }
+    let res = match send(Request::put(&url(path)), Some(body)).await {
+        Ok(resp) if resp.ok() => Ok(()),
+        Ok(resp) => Err(failure(resp).await),
+        Err(e) => Err(e),
+    };
+    changing();
+    res
 }
 
 pub async fn delete(path: &str) -> ApiResult<()> {
     changing();
-    let resp = send(Request::delete(&url(path)), None::<&()>).await?;
-    if resp.ok() { Ok(()) } else { Err(failure(resp).await) }
+    let res = match send(Request::delete(&url(path)), None::<&()>).await {
+        Ok(resp) if resp.ok() => Ok(()),
+        Ok(resp) => Err(failure(resp).await),
+        Err(e) => Err(e),
+    };
+    changing();
+    res
 }

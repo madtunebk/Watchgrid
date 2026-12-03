@@ -11,10 +11,12 @@ impl ApiError {
         Self { status, code: code.into(), message: message.into() }
     }
 
+    #[cfg(not(feature = "live-api"))]
     pub fn not_found(what: &str) -> Self {
         Self::new(404, "not_found", format!("{what} not found"))
     }
 
+    #[cfg(not(feature = "live-api"))]
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::new(409, "conflict", message)
     }

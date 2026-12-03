@@ -12,21 +12,38 @@ use super::grid::Grid;
 use super::layout::GridLayout;
 use super::slots::Slots;
 use super::view_state::WallView;
-use crate::api::{self, Topic, use_query};
+use crate::api::{self, ApiError, Topic, use_query};
 use crate::clock::use_interval;
 use crate::features::cameras::NoCameras;
 use crate::prefs;
 use crate::ui::form::Segmented;
-use crate::ui::{I, Icon, Page, Skeleton};
+use crate::ui::{ErrorBox, I, Icon, Page, Skeleton};
 
 const LAYOUT_KEY: &str = "ui.live.layout";
 const CYCLE_EVERY: Duration = Duration::from_secs(15);
+
+/// High-level page phase; `<Grid>` only remounts when this changes, never
+/// on the 5 s camera status poll.
+#[derive(Clone, PartialEq)]
+enum Phase {
+    Loading,
+    Failed(ApiError),
+    Empty,
+    Ready,
+}
 
 #[component]
 pub fn LiveViewPage() -> impl IntoView {
     // Poll so tiles show current motion / recording / connection state.
     let cameras = use_query(Topic::Cameras, Some(Duration::from_secs(5)), api::get_cameras);
+    let phase = Memo::new(move |_| match cameras.get() {
+        None => Phase::Loading,
+        Some(Err(e)) => Phase::Failed(e),
+        Some(Ok(l)) if l.is_empty() => Phase::Empty,
+        Some(Ok(_)) => Phase::Ready,
+    });
     let list = Memo::new(move |_| cameras.get().and_then(Result::ok));
+    let camera_ids = Memo::new(move |_| list.get().map(|l| l.into_iter().map(|c| c.id).collect::<Vec<_>>()));
     let by_id = Signal::derive(move || {
         list.get().unwrap_or_default().into_iter().map(|c| (c.id.clone(), c)).collect::<HashMap<_, _>>()
     });
@@ -74,7 +91,9 @@ pub fn LiveViewPage() -> impl IntoView {
     // browser tab froze in that loop.
     let first_run = StoredValue::new(!arranged_before);
     Effect::new(move || {
-        let Some(list) = list.get() else { return };
+        // Track only the camera ID set, not 5 s status ticks.
+        let Some(_) = camera_ids.get() else { return };
+        let Some(list) = list.get_untracked() else { return };
         slots.forget_missing(&list);
         if list.is_empty() {
             return;
@@ -111,7 +130,7 @@ pub fn LiveViewPage() -> impl IntoView {
     on_cleanup(move || keys.remove());
 
     // Controls and the load footer mean nothing without cameras.
-    let has_cameras = Signal::derive(move || list.get().is_some_and(|l| !l.is_empty()));
+    let has_cameras = Memo::new(move |_| phase.get() == Phase::Ready);
 
     let subtitle = Signal::derive(move || {
         list.get().map(|l| {
@@ -141,10 +160,11 @@ pub fn LiveViewPage() -> impl IntoView {
             })} }
         >
             <div class="live-wall" node_ref=wall>
-                {move || match list.get() {
-                    None => view! { <div class="live-wall__loading"><Skeleton lines=1 height="60vh" /></div> }.into_any(),
-                    Some(l) if l.is_empty() => view! { <div class="live-wall__empty"><NoCameras /></div> }.into_any(),
-                    Some(_) => view! { <Grid layout page slots cameras=by_id view /> }.into_any(),
+                {move || match phase.get() {
+                    Phase::Loading => view! { <div class="live-wall__loading"><Skeleton lines=1 height="60vh" /></div> }.into_any(),
+                    Phase::Failed(error) => view! { <div class="live-wall__empty"><ErrorBox error /></div> }.into_any(),
+                    Phase::Empty => view! { <div class="live-wall__empty"><NoCameras /></div> }.into_any(),
+                    Phase::Ready => view! { <Grid layout page slots cameras=by_id view /> }.into_any(),
                 }}
                 <CameraOverlay view cameras=by_id />
                 <Show when=move || has_cameras.get()>

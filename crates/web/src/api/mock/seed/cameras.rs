@@ -23,7 +23,7 @@ struct Spec {
 }
 
 const FLEET: &[Spec] = &[
-    Spec { id: "cam-front", name: "Front Door", location: "Entrance", host: "192.168.1.26", online: true, has_sub: true,
+    Spec { id: "cam-front", name: "Front Door", location: "Entrance", host: "192.168.1.100", online: true, has_sub: true,
         mode: RecordingMode::Events, motion: true, motion_active: true, recording: Some(RecordingReason::Motion) },
     Spec { id: "cam-driveway", name: "Driveway", location: "Outside, north", host: "192.168.1.27", online: true, has_sub: true,
         mode: RecordingMode::Events, motion: true, motion_active: false, recording: None },

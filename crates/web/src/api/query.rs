@@ -28,6 +28,7 @@ pub enum Topic {
 
 impl Topic {
     const COUNT: usize = 8;
+    #[cfg(feature = "live-api")]
     pub const ALL: [Topic; Self::COUNT] =
         [Topic::Server, Topic::System, Topic::Notifications, Topic::Cameras, Topic::Events, Topic::Recordings, Topic::Storage, Topic::Settings];
 }

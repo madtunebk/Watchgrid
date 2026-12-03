@@ -9,7 +9,7 @@ use crate::ui::{I, Icon, Popover};
 
 /// "…" overflow menu: details, edit, enable/disable, delete.
 #[component]
-pub fn ActionsMenu(camera_id: String, camera_name: String, enabled: bool) -> impl IntoView {
+pub fn ActionsMenu(camera_id: String, #[prop(into)] camera_name: Signal<String>, #[prop(into)] enabled: Signal<bool>) -> impl IntoView {
     if !can_change() {
         // Viewers: only the details link.
         return view! {
@@ -35,11 +35,11 @@ pub fn ActionsMenu(camera_id: String, camera_name: String, enabled: bool) -> imp
             error.set(None);
             spawn_local(async move {
                 // The menu stays open on failure so the reason can be read.
-                match mutations::set_enabled(id, !enabled).await {
-                    Ok(_) => open.set(false),
-                    Err(e) => error.set(Some(e.to_string())),
+                match mutations::set_enabled(id, !enabled.get_untracked()).await {
+                    Ok(_) => { let _ = open.try_set(false); }
+                    Err(e) => { let _ = error.try_set(Some(e.to_string())); }
                 }
-                busy.set(false);
+                let _ = busy.try_set(false);
             });
         }
     };
@@ -61,7 +61,7 @@ pub fn ActionsMenu(camera_id: String, camera_name: String, enabled: bool) -> imp
                     <div class="menu__sep"></div>
                     <button class="menu__item" disabled=busy on:click=toggle_enabled.clone()>
                         <Icon icon=I::Power class="icon icon--sm" />
-                        {move || match (busy.get(), enabled) {
+                        {move || match (busy.get(), enabled.get()) {
                             (true, _) => "Working…",
                             (false, true) => "Disable camera",
                             (false, false) => "Enable camera",

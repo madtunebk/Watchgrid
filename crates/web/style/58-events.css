@@ -35,17 +35,7 @@
 }
 .type-toggle:hover { color: var(--fg); border-color: var(--line-strong); }
 .type-toggle--on { color: currentColor; background: color-mix(in srgb, currentColor 14%, transparent); border-color: color-mix(in srgb, currentColor 45%, transparent); }
-.type-toggle--motion.type-toggle--on { color: var(--motion); }
-.type-toggle--person.type-toggle--on { color: #60a5fa; }
-.type-toggle--vehicle.type-toggle--on { color: #a78bfa; }
-.type-toggle--animal.type-toggle--on { color: #34d399; }
-.type-toggle--onvif.type-toggle--on { color: #94a3b8; }
-.type-toggle--manual.type-toggle--on { color: #f87171; }
-.type-toggle--api.type-toggle--on { color: #22d3ee; }
-.type-toggle--scheduled.type-toggle--on { color: #a78bfa; }
-.type-toggle--offline.type-toggle--on { color: var(--danger); }
-.type-toggle--online.type-toggle--on { color: var(--online); }
-.type-toggle--security.type-toggle--on { color: var(--danger); }
+/* Per-type colors are shared with `.evt-chip--*` in 52-events.css. */
 .type-toggle__future { font-size: 0.6667rem; font-weight: 600; letter-spacing: 0; text-transform: lowercase; opacity: 0.7; }
 
 /* Day-grouped list */

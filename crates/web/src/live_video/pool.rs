@@ -62,10 +62,11 @@ pub fn attached(lease: Lease) {
     });
 }
 
-/// The widget is gone: detach its video and keep the player briefly.
+/// The widget is gone: detach & mute its video and keep the player briefly.
 pub fn release(lease: Lease) {
     POOL.with_borrow_mut(|pool| {
         let Some((url, player)) = pool.active.remove(&lease) else { return };
+        player.video.set_muted(true);
         player.video.remove();
         let key = url.clone();
         let timer = Timeout::new(LINGER_MS, move || {
@@ -74,7 +75,11 @@ pub fn release(lease: Lease) {
             let expired = POOL.with_borrow_mut(|pool| {
                 let list = pool.idle.get_mut(&key)?;
                 let i = list.iter().position(|(l, _, _)| *l == lease)?;
-                Some(list.swap_remove(i))
+                let item = list.swap_remove(i);
+                if list.is_empty() {
+                    pool.idle.remove(&key);
+                }
+                Some(item)
             });
             drop(expired.map(|(_, player, _)| player));
         });

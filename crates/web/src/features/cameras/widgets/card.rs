@@ -2,41 +2,48 @@ use leptos::prelude::*;
 use leptos_router::components::A;
 
 use super::actions_menu::ActionsMenu;
-use crate::features::cameras::labels;
 use super::preview::CameraPreview;
 use super::record_button::RecordButton;
 use crate::api::{Camera, CameraStatus};
+use crate::features::cameras::labels;
 use crate::features::events;
 use crate::format;
 use crate::ui::{Badge, I, Icon};
 
 /// Overview card: identity, live preview, key settings, quick actions.
+/// Mounted stably by camera ID; all fields update reactively so open menus,
+/// dialogs and `IntersectionObserver`s stay intact across refreshes.
 #[component]
-pub fn CameraCard(camera: Camera) -> impl IntoView {
-    let (tone, status) = labels::connection(&camera);
-    let href = format!("/cameras/{}", camera.id);
-    let id = camera.id.clone();
-    let name = camera.name.clone();
-    let open_label = format!("Open {name}");
-    let (menu_name, camera_enabled) = (name.clone(), camera.enabled);
-    let host = camera.host.clone();
-    let motion_on = camera.motion.enabled;
-    let mode = labels::mode_tag(camera.recording.mode);
+pub fn CameraCard(#[prop(into)] camera: Signal<Camera>) -> impl IntoView {
+    let id = camera.with_untracked(|c| c.id.clone());
+    let href = format!("/cameras/{id}");
     let frame = NodeRef::<leptos::html::Div>::new();
     let on_screen = crate::ui::use_on_screen(frame);
-    let recording = camera.recording_active;
-    let camera_reason = camera.recording_reason;
-    let can_record = camera.enabled && camera.status == CameraStatus::Online;
-    let last_event = camera
-        .last_event
-        .as_ref()
-        .map(|e| format!("{} · {}", events::title(e.kind), format::relative(e.time)))
-        .unwrap_or_else(|| "None yet".into());
+
+    let name = Memo::new(move |_| camera.with(|c| c.name.clone()));
+    let open_label = Signal::derive(move || format!("Open {}", name.get()));
+    let tone = Signal::derive(move || camera.with(|c| labels::connection(c).0));
+    let status = Signal::derive(move || camera.with(|c| labels::connection(c).1));
+    let host = Memo::new(move |_| camera.with(|c| c.host.clone()));
+    let enabled = Memo::new(move |_| camera.with(|c| c.enabled));
+    let motion_on = Memo::new(move |_| camera.with(|c| c.motion.enabled));
+    let mode = Memo::new(move |_| camera.with(|c| labels::mode_tag(c.recording.mode)));
+    let recording = Memo::new(move |_| camera.with(|c| c.recording_active));
+    let reason = Memo::new(move |_| camera.with(|c| c.recording_reason));
+    let can_record = Memo::new(move |_| camera.with(|c| c.enabled && c.status == CameraStatus::Online));
+    let last_event = Memo::new(move |_| {
+        camera.with(|c| {
+            c.last_event
+                .as_ref()
+                .map(|e| format!("{} · {}", events::title(e.kind), format::relative(e.time)))
+                .unwrap_or_else(|| "None yet".into())
+        })
+    });
 
     view! {
         <article class="cam-card">
             <header class="cam-card__head">
-                <A href=href.clone() attr:class="cam-card__name truncate">{name}</A>
+                <A href=href.clone() attr:class="cam-card__name truncate">{move || name.get()}</A>
                 <Badge tone label=status dot=true />
             </header>
 
@@ -45,7 +52,7 @@ pub fn CameraCard(camera: Camera) -> impl IntoView {
                 // long camera lists would otherwise stream every camera).
                 <div class="cam-card__frame" node_ref=frame>
                     {move || if on_screen.get() {
-                        view! { <CameraPreview camera=camera.clone() substream=true /> }.into_any()
+                        view! { <CameraPreview camera substream=true /> }.into_any()
                     } else {
                         view! { <div class="preview"></div> }.into_any()
                     }}
@@ -55,19 +62,19 @@ pub fn CameraCard(camera: Camera) -> impl IntoView {
             <dl class="cam-card__facts">
                 <div class="fact fact--wide">
                     <dt>"Host"</dt>
-                    <dd class="mono">{host}</dd>
+                    <dd class="mono">{move || host.get()}</dd>
                 </div>
                 <div class="fact">
                     <dt>"Motion detection"</dt>
-                    <dd class:fact--on=motion_on>{if motion_on { "ON" } else { "OFF" }}</dd>
+                    <dd class:fact--on=move || motion_on.get()>{move || if motion_on.get() { "ON" } else { "OFF" }}</dd>
                 </div>
                 <div class="fact">
                     <dt>"Recording mode"</dt>
-                    <dd>{mode}</dd>
+                    <dd>{move || mode.get()}</dd>
                 </div>
                 <div class="fact fact--wide">
                     <dt>"Last event"</dt>
-                    <dd class="truncate">{last_event}</dd>
+                    <dd class="truncate">{move || last_event.get()}</dd>
                 </div>
             </dl>
 
@@ -75,9 +82,9 @@ pub fn CameraCard(camera: Camera) -> impl IntoView {
                 <A href=href attr:class="btn btn--sm btn--secondary">
                     <Icon icon=I::MonitorPlay class="icon icon--sm" />"Live"
                 </A>
-                <RecordButton camera_id=id.clone() recording reason=camera_reason available=can_record />
+                <RecordButton camera_id=id.clone() recording reason available=can_record />
                 <span class="cam-card__spacer"></span>
-                <ActionsMenu camera_id=id camera_name=menu_name enabled=camera_enabled />
+                <ActionsMenu camera_id=id camera_name=name enabled />
             </footer>
         </article>
     }

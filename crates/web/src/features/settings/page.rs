@@ -13,9 +13,14 @@ pub fn SettingsPage() -> impl IntoView {
         ALL.iter().find(|s| s.key == key).unwrap_or(&ALL[0]).key
     });
     let settings = use_query(Topic::Settings, None, api::get_settings);
-    let current = Memo::new(move |_| settings.get().and_then(Result::ok));
-    // Sections render once settings exist; later saves flow in through `current`.
-    let loaded = Memo::new(move |_| current.get().is_some());
+    // Keep the last successful snapshot so a transient refetch failure never panics mounted sections.
+    let last = RwSignal::new(None::<Settings>);
+    Effect::new(move |_| {
+        if let Some(Ok(s)) = settings.get() {
+            last.set(Some(s));
+        }
+    });
+    let loaded = Memo::new(move |_| last.with(Option::is_some));
 
     let title = Signal::derive(move || ALL.iter().find(|s| s.key == section.get()).map_or("Settings", |s| s.label).to_string());
 
@@ -42,7 +47,10 @@ pub fn SettingsPage() -> impl IntoView {
                                 _ => view! { <Skeleton lines=6 height="3rem" /> }.into_any(),
                             };
                         }
-                        let s: Signal<Settings> = Signal::derive(move || current.get().expect("loaded"));
+                        let Some(fallback) = last.get_untracked() else {
+                            return view! { <Skeleton lines=6 height="3rem" /> }.into_any();
+                        };
+                        let s: Signal<Settings> = Signal::derive(move || last.get().unwrap_or_else(|| fallback.clone()));
                         match section.get() {
                             "cameras" => view! { <sections::CamerasSection /> }.into_any(),
                             "recording" => view! { <sections::RecordingSection settings=s /> }.into_any(),

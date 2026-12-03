@@ -83,8 +83,11 @@ pub fn RecordingsPage() -> impl IntoView {
 
     // + / − zoom the timeline.
     let keys = window_event_listener(ev::keydown, move |e| {
+        if e.ctrl_key() || e.meta_key() || e.alt_key() || selected.get_untracked().is_some() {
+            return;
+        }
         let typing = e.target().and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(t).ok())
-            .is_some_and(|el| matches!(el.tag_name().as_str(), "INPUT" | "SELECT" | "TEXTAREA"));
+            .is_some_and(|el| matches!(el.tag_name().as_str(), "INPUT" | "SELECT" | "TEXTAREA") || el.is_content_editable());
         let dir = match e.key().as_str() { "+" | "=" => 1, "-" | "_" => -1, _ => 0 };
         if typing || dir == 0 || state.get_untracked().view != View::Timeline {
             return;

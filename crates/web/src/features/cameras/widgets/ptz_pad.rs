@@ -88,8 +88,8 @@ pub fn PtzPad(camera_id: String, #[prop(optional)] compact: bool, #[prop(optiona
     let release = {
         let id = camera_id.clone();
         move || {
-            if held.get_untracked().is_some() {
-                held.set(None);
+            if held.try_get_untracked().flatten().is_some() {
+                let _ = held.try_set(None);
                 let id = id.clone();
                 spawn_local(async move {
                     let _ = api::ptz_stop(id).await;
@@ -97,18 +97,35 @@ pub fn PtzPad(camera_id: String, #[prop(optional)] compact: bool, #[prop(optiona
             }
         }
     };
+    on_cleanup(release.clone());
 
     let arrow = move |dir: Dir, icon: I, label: &'static str, class: &'static str| {
-        let (press, release, release2) = (press.clone(), release.clone(), release.clone());
+        let (press_ptr, press_key) = (press.clone(), press.clone());
+        let (rel_up, rel_leave, rel_cancel, rel_blur, rel_key) = (release.clone(), release.clone(), release.clone(), release.clone(), release.clone());
         view! {
-            <button class=format!("ptz__btn {class}") aria-label=label title=label
+            <button type="button" class=format!("ptz__btn {class}") aria-label=label title=label
                 class:ptz__btn--held=move || held.get() == Some(dir)
                 on:pointerdown=move |ev| {
                     ev.prevent_default();
-                    press(dir);
+                    press_ptr(dir);
                 }
-                on:pointerup=move |_| release()
-                on:pointerleave=move |_| release2()>
+                on:pointerup=move |_| rel_up()
+                on:pointerleave=move |_| rel_leave()
+                on:pointercancel=move |_| rel_cancel()
+                on:blur=move |_| rel_blur()
+                on:keydown=move |ev| {
+                    if matches!(ev.key().as_str(), "Enter" | " ") {
+                        ev.prevent_default();
+                        if !ev.repeat() {
+                            press_key(dir);
+                        }
+                    }
+                }
+                on:keyup=move |ev| {
+                    if matches!(ev.key().as_str(), "Enter" | " ") {
+                        rel_key();
+                    }
+                }>
                 <Icon icon=icon class="icon icon--sm" />
             </button>
         }

@@ -30,7 +30,7 @@ pub fn check(i: &CameraInput) -> Errors {
     if i.host.is_empty() {
         e.host = Some("Host or IP address is required".into());
     } else if i.host.contains(char::is_whitespace) || i.host.contains("://") {
-        e.host = Some("Enter only the host name or IP, e.g. 192.168.1.26".into());
+        e.host = Some("Enter only the host name or IP, e.g. 192.168.1.100".into());
     }
     if i.main_stream_url.is_empty() {
         e.main_url = Some("The main RTSP stream is required".into());
@@ -45,7 +45,7 @@ pub fn check(i: &CameraInput) -> Errors {
     if let Some(o) = &i.onvif
         && !(o.url.starts_with("http://") || o.url.starts_with("https://"))
     {
-        e.onvif_url = Some("ONVIF device service URL, e.g. http://192.168.1.26/onvif/device_service".into());
+        e.onvif_url = Some("ONVIF device service URL, e.g. http://192.168.1.100/onvif/device_service".into());
     }
     e
 }

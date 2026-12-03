@@ -66,15 +66,17 @@ pub fn ExportMenu(subject: ExportSubject) -> impl IntoView {
 
     // Poll unfinished uploads.
     use_interval(Duration::from_millis(600), move || {
-        for (job, _) in jobs.get_untracked() {
+        let Some(current) = jobs.try_get_untracked() else { return };
+        for (job, _) in current {
             if matches!(job.state, ExportState::Queued | ExportState::Uploading) {
                 spawn_local(async move {
                     if let Ok(fresh) = api::get_export_job(job.id.clone()).await {
-                        let Some(name) = jobs.get_untracked().into_iter().find(|(j, _)| j.id == fresh.id).map(|(_, n)| n) else { return };
+                        let Some(list) = jobs.try_get_untracked() else { return };
+                        let Some(name) = list.into_iter().find(|(j, _)| j.id == fresh.id).map(|(_, n)| n) else { return };
                         if outcome(&fresh, &name) {
-                            jobs.update(|list| list.retain(|(j, _)| j.id != fresh.id));
+                            jobs.try_update(|list| list.retain(|(j, _)| j.id != fresh.id));
                         } else {
-                            jobs.update(|list| {
+                            jobs.try_update(|list| {
                                 if let Some(entry) = list.iter_mut().find(|(j, _)| j.id == fresh.id) {
                                     entry.0 = fresh;
                                 }
@@ -95,7 +97,9 @@ pub fn ExportMenu(subject: ExportSubject) -> impl IntoView {
                 match subject.upload(t.id.clone()).await {
                     // An earlier upload of this clip is reused.
                     Ok(job) if job.state == ExportState::Done => toaster.show(Tone::Online, format!("Already uploaded to {}", t.name)),
-                    Ok(job) => jobs.update(|l| l.insert(0, (job, t.name.clone()))),
+                    Ok(job) => {
+                        jobs.try_update(|l| l.insert(0, (job, t.name.clone())));
+                    }
                     Err(e) => toaster.show(Tone::Danger, format!("Upload to {} failed: {e}", t.name)),
                 }
             });
@@ -113,7 +117,7 @@ pub fn ExportMenu(subject: ExportSubject) -> impl IntoView {
             let url = format!("{origin}/events/{event_id}");
             spawn_local(async move {
                 let ok = clipboard::copy(&url).await;
-                note.set(Some(if ok { "Link copied to clipboard".into() } else { format!("Copy this link: {url}") }));
+                note.try_set(Some(if ok { "Link copied to clipboard".into() } else { format!("Copy this link: {url}") }));
             });
         }
     };
@@ -139,7 +143,7 @@ pub fn ExportMenu(subject: ExportSubject) -> impl IntoView {
                     Ok(None) => "This event has no video clip.".into(),
                     Err(e) => e.message,
                 };
-                note.set(Some(message));
+                note.try_set(Some(message));
             });
         }
     };

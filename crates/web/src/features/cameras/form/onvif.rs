@@ -43,7 +43,7 @@ pub fn OnvifSection(draft: Draft, errors: Signal<Errors>, editing: bool) -> impl
                 <div class="form-grid">
                     <div class="form-grid__wide">
                         <Field label="ONVIF URL" error=Signal::derive(move || errors.get().onvif_url)>
-                            <TextInput value=draft.onvif_url placeholder="http://192.168.1.26/onvif/device_service" mono=true />
+                            <TextInput value=draft.onvif_url placeholder="http://192.168.1.100/onvif/device_service" mono=true />
                         </Field>
                     </div>
                     <Field label="ONVIF username">

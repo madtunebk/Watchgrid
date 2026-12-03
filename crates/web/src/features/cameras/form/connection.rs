@@ -17,6 +17,7 @@ pub fn ConnectionSection(draft: Draft, errors: Signal<Errors>, editing: bool, ca
             username: draft.username.get(),
             password: (!pass.is_empty()).then_some(pass),
             camera_id: camera_id.clone(),
+            main_stream_url: Some(draft.main_url.get()).filter(|u| !u.trim().is_empty()),
         };
         probe::run(state, api::test_connection(req));
     };
@@ -27,7 +28,7 @@ pub fn ConnectionSection(draft: Draft, errors: Signal<Errors>, editing: bool, ca
             <div class="form-grid">
                 <div class="form-grid__wide">
                     <Field label="Host / IP" required=true error=Signal::derive(move || errors.get().host)>
-                        <TextInput value=draft.host placeholder="192.168.1.26" mono=true />
+                        <TextInput value=draft.host placeholder="192.168.1.100" mono=true />
                     </Field>
                 </div>
                 <Field label="Username">

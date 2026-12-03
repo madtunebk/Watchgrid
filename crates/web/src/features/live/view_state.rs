@@ -62,6 +62,7 @@ impl WallView {
         on_cleanup(move || {
             pop.remove();
             fs.remove();
+            keyboard_lock_escape(false);
         });
         view
     }

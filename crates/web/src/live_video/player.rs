@@ -20,6 +20,8 @@ const CATCH_UP_TO: f64 = 0.3;
 const KEEP_BEHIND: f64 = 10.0;
 const TRIM_AFTER: f64 = 30.0;
 const RECONNECT_MS: u32 = 2_000;
+/// Cap queued MSE segments so a paused/slow tab cannot OOM on ArrayBuffers.
+const MAX_QUEUE: usize = 60;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlayerState {
@@ -70,7 +72,9 @@ struct Connection {
     buffer: Option<SourceBuffer>,
     queue: VecDeque<ArrayBuffer>,
     started: bool,
-    _handlers: Vec<Closure<dyn FnMut(Event)>>,
+    on_open: Option<Closure<dyn FnMut(Event)>>,
+    on_updateend: Option<Closure<dyn FnMut(Event)>>,
+    _ws_handlers: Vec<Closure<dyn FnMut(Event)>>,
 }
 
 impl Player {
@@ -123,7 +127,17 @@ fn connect(shared: &Shared) {
     let on_open = handler(&weak, generation, |shared, _| open_socket(shared));
     source.add_event_listener_with_callback("sourceopen", on_open.as_ref().unchecked_ref()).ok();
     inner.video.set_src(&object_url);
-    inner.conn = Some(Connection { source, object_url, ws: None, buffer: None, queue: VecDeque::new(), started: false, _handlers: vec![on_open] });
+    inner.conn = Some(Connection {
+        source,
+        object_url,
+        ws: None,
+        buffer: None,
+        queue: VecDeque::new(),
+        started: false,
+        on_open: Some(on_open),
+        on_updateend: None,
+        _ws_handlers: Vec::new(),
+    });
 }
 
 fn open_socket(shared: &Shared) {
@@ -138,7 +152,11 @@ fn open_socket(shared: &Shared) {
     let weak = Rc::downgrade(shared);
     let on_message = handler(&weak, generation, |shared, e| on_message(shared, e.unchecked_into()));
     let on_close = handler(&weak, generation, |shared, _| {
-        if !matches!(shared.borrow().state.get_untracked(), PlayerState::Offline(_) | PlayerState::Unsupported(_)) {
+        let state = shared.borrow().state.get_untracked();
+        if matches!(state, PlayerState::Unsupported(_)) {
+            return;
+        }
+        if !matches!(state, PlayerState::Offline(_)) {
             set_state(shared, PlayerState::Connecting);
         }
         schedule_reconnect(shared);
@@ -147,7 +165,7 @@ fn open_socket(shared: &Shared) {
     ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
     if let Some(conn) = inner.conn.as_mut() {
         conn.ws = Some(ws);
-        conn._handlers.extend([on_message, on_close]);
+        conn._ws_handlers = vec![on_message, on_close];
     }
 }
 
@@ -158,6 +176,9 @@ fn on_message(shared: &Shared, e: MessageEvent) {
             return;
         }
         if let Some(conn) = shared.borrow_mut().conn.as_mut() {
+            if conn.queue.len() >= MAX_QUEUE {
+                conn.queue.pop_front();
+            }
             conn.queue.push_back(buf.clone());
         }
         pump(shared);
@@ -177,9 +198,7 @@ fn on_message(shared: &Shared, e: MessageEvent) {
 fn on_init(shared: &Shared, codec: String, audio: bool) {
     let mime = format!("video/mp4; codecs=\"{codec}\"");
     if !MediaSource::is_type_supported(&mime) {
-        if let Some(conn) = shared.borrow_mut().conn.as_mut() {
-            conn.queue.clear();
-        }
+        stop_socket(shared);
         let reason = if codec.starts_with("hvc1.") {
             "this browser can't play HEVC (H.265); use an HEVC-capable browser or an H.264 camera stream".to_string()
         } else {
@@ -211,11 +230,12 @@ fn on_init(shared: &Shared, codec: String, audio: bool) {
                 buffer.set_mode(SourceBufferAppendMode::Segments);
                 let on_done = handler(&weak, generation, |shared, _| pump(shared));
                 buffer.add_event_listener_with_callback("updateend", on_done.as_ref().unchecked_ref()).ok();
-                conn._handlers.push(on_done);
+                conn.on_updateend = Some(on_done);
                 conn.buffer = Some(buffer);
             }
             Err(_) => {
                 drop(inner);
+                stop_socket(shared);
                 set_state(shared, PlayerState::Unsupported(format!("cannot open a {codec} decoder")));
             }
         },
@@ -282,12 +302,29 @@ thread_local! {
     static IGNORE: Closure<dyn FnMut(JsValue)> = Closure::new(|_| {});
 }
 
-fn play(video: &HtmlVideoElement) {
+pub(super) fn play(video: &HtmlVideoElement) {
     if let Ok(p) = video.play() {
         // Autoplay may be refused (e.g. background tab); that's fine.
         IGNORE.with(|ignore| {
             let _ = p.catch(ignore);
         });
+    }
+}
+
+/// Close just the WebSocket (used when the browser cannot decode the stream,
+/// so we stop pulling media bytes immediately without reconnecting).
+fn stop_socket(shared: &Shared) {
+    let mut inner = shared.borrow_mut();
+    inner.retry = None;
+    if let Some(conn) = inner.conn.as_mut() {
+        conn.queue.clear();
+        if let Some(ws) = conn.ws.take() {
+            ws.set_onmessage(None);
+            ws.set_onclose(None);
+            ws.set_onerror(None);
+            let _ = ws.close();
+        }
+        conn._ws_handlers.clear();
     }
 }
 
@@ -310,7 +347,14 @@ fn close(conn: Connection, video: &HtmlVideoElement) {
     if let Some(ws) = &conn.ws {
         ws.set_onmessage(None);
         ws.set_onclose(None);
+        ws.set_onerror(None);
         let _ = ws.close();
+    }
+    if let Some(cb) = &conn.on_open {
+        let _ = conn.source.remove_event_listener_with_callback("sourceopen", cb.as_ref().unchecked_ref());
+    }
+    if let (Some(buf), Some(cb)) = (&conn.buffer, &conn.on_updateend) {
+        let _ = buf.remove_event_listener_with_callback("updateend", cb.as_ref().unchecked_ref());
     }
     let _ = video.remove_attribute("src");
     video.load();

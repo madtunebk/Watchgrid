@@ -8,13 +8,28 @@ mod list;
 mod mutations;
 mod widgets;
 
+use std::collections::HashMap;
+
+use leptos::prelude::*;
+
 pub use details::CameraDetailsPage;
 pub use form::CameraFormPage;
 pub use list::CamerasPage;
 pub use widgets::{CameraCard, CameraPreview, NoCameras, PtzPad, RecordButton};
 
-/// Key for keyed lists: a refresh rebuilds only the cameras that changed,
-/// so unchanged cards keep their preview and rows keep an open menu.
-pub fn render_key(c: &crate::api::Camera) -> String {
-    format!("{c:?}")
+use crate::api::Camera;
+
+/// Reactive per-camera signal backed by a map memo, retaining the last known
+/// value while an item is being removed from a `<For>` keyed by `c.id`.
+pub fn camera_signal(id: String, by_id: Memo<HashMap<String, Camera>>, initial: Camera) -> Signal<Camera> {
+    let last = StoredValue::new(initial);
+    Memo::new(move |_| {
+        if let Some(found) = by_id.with(|m| m.get(&id).cloned()) {
+            last.set_value(found.clone());
+            found
+        } else {
+            last.get_value()
+        }
+    })
+    .into()
 }

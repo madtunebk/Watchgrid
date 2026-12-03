@@ -15,7 +15,12 @@ use crate::ui::{ConfirmDialog, I, Icon, Tone, use_toaster};
 
 #[component]
 pub fn RecordingDrawer(recording: Recording, camera_name: String, on_close: Callback<()>) -> impl IntoView {
-    let esc = window_event_listener(ev::keydown, move |e| if e.key() == "Escape" { on_close.run(()) });
+    let confirm_delete = RwSignal::new(false);
+    let esc = window_event_listener(ev::keydown, move |e| {
+        if e.key() == "Escape" && !e.default_prevented() && !confirm_delete.get_untracked() {
+            on_close.run(());
+        }
+    });
     on_cleanup(move || esc.remove());
 
     // The first event (if any) sets the highlighted part of the clip.
@@ -51,7 +56,6 @@ pub fn RecordingDrawer(recording: Recording, camera_name: String, on_close: Call
     let inherited = by_events > 0;
     let busy = RwSignal::new(false);
     let protect_error = RwSignal::new(None::<String>);
-    let confirm_delete = RwSignal::new(false);
     let toaster = use_toaster();
     let do_delete = Callback::new({
         let id = recording.id.clone();
@@ -88,12 +92,19 @@ pub fn RecordingDrawer(recording: Recording, camera_name: String, on_close: Call
         move |_| {
             let (id, next) = (id.clone(), !protected.get_untracked());
             busy.set(true);
+            protect_error.set(None);
             spawn_local(async move {
                 match api::set_recording_protected(id, next).await {
-                    Ok(()) => protected.set(next),
-                    Err(e) => protect_error.set(Some(e.to_string())),
+                    Ok(()) => {
+                        let _ = protected.try_set(next);
+                        api::invalidate(api::Topic::Recordings);
+                        api::invalidate(api::Topic::Storage);
+                    }
+                    Err(e) => {
+                        let _ = protect_error.try_set(Some(e.to_string()));
+                    }
                 }
-                busy.set(false);
+                let _ = busy.try_set(false);
             });
         }
     };

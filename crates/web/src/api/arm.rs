@@ -8,14 +8,16 @@ pub async fn get_arm() -> ApiResult<ArmState> {
 
 /// POST /api/v1/arm — arm `cameras` (empty = all), adding to those armed.
 pub async fn arm_cameras(cameras: Vec<Id>) -> ApiResult<ArmState> {
-    let state = backend::arm::change(ArmInput { armed: true, cameras }).await;
+    let state = backend::arm::change(ArmInput { armed: true, cameras }).await?;
     invalidate(Topic::Cameras);
-    state
+    invalidate(Topic::System);
+    Ok(state)
 }
 
 /// POST /api/v1/arm — disarm every armed camera (each back as it was).
 pub async fn disarm_cameras() -> ApiResult<ArmState> {
-    let state = backend::arm::change(ArmInput { armed: false, cameras: Vec::new() }).await;
+    let state = backend::arm::change(ArmInput { armed: false, cameras: Vec::new() }).await?;
     invalidate(Topic::Cameras);
-    state
+    invalidate(Topic::System);
+    Ok(state)
 }

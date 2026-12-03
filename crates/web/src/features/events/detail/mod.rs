@@ -56,6 +56,14 @@ pub fn EventDetailPage() -> impl IntoView {
     // ← older, → newer
     let nav = navigate.clone();
     let keys = window_event_listener(ev::keydown, move |e| {
+        if e.ctrl_key() || e.meta_key() || e.alt_key() || e.default_prevented() {
+            return;
+        }
+        let busy_target = e.target().and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(t).ok())
+            .is_some_and(|el| matches!(el.tag_name().as_str(), "INPUT" | "SELECT" | "TEXTAREA" | "VIDEO") || el.is_content_editable());
+        if busy_target {
+            return;
+        }
         let Some(d) = current.get_untracked() else { return };
         let target = match e.key().as_str() {
             "ArrowLeft" => d.previous,
