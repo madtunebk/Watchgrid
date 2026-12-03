@@ -25,6 +25,7 @@ use crate::media::{MediaHub, StreamKind};
 
 pub use auto::AutoRecorders;
 use crate::recordings::RecordingFiles;
+use crate::storage::Sweeper;
 
 /// How long STOP waits for the file to be finalized.
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -48,6 +49,8 @@ pub struct Deps {
     pub bus: Bus,
     /// Recordings in progress (playable before they finish).
     pub live: Arc<live::LiveClips>,
+    /// Retention sweeper to wake on disk-full or published clips.
+    pub retention: Arc<Sweeper>,
 }
 
 /// What to record and why.

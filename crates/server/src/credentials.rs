@@ -18,6 +18,7 @@ use std::path::Path;
 
 use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
+use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(test)]
 const KEY_FILE: &str = "master.key";
@@ -52,16 +53,18 @@ impl CredentialStore {
         Self { cipher: Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key)) }
     }
 
-    /// Load the master key from `dir`, creating it (0600) on first run.
-    /// Read the key file, creating a new random key (mode 0600) if missing.
+    /// Read the key file, creating a new random key (mode 0600, atomic +
+    /// synced) if missing.
     pub fn load_or_create(path: &Path) -> io::Result<Self> {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
-        let mut key = [0u8; 32];
-        match std::fs::File::open(&path) {
+        let mut key = Zeroizing::new([0u8; 32]);
+        match std::fs::File::open(path) {
             Ok(mut f) => {
-                let mut buf = Vec::new();
+                #[cfg(unix)]
+                check_key_permissions(path, &f);
+                let mut buf = Zeroizing::new(Vec::new());
                 f.read_to_end(&mut buf)?;
                 if buf.len() != key.len() {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a 32-byte key", path.display())));
@@ -69,12 +72,10 @@ impl CredentialStore {
                 key.copy_from_slice(&buf);
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                key.copy_from_slice(&Aes256Gcm::generate_key(OsRng));
-                let mut opts = std::fs::OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(unix)]
-                std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-                opts.open(&path)?.write_all(&key)?;
+                let mut generated = Aes256Gcm::generate_key(OsRng);
+                key.copy_from_slice(&generated);
+                generated.as_mut_slice().zeroize();
+                write_key_atomically(path, &key)?;
                 tracing::info!("created credential master key at {}", path.display());
             }
             Err(e) => return Err(e),
@@ -95,7 +96,7 @@ impl CredentialStore {
         Ok(out)
     }
 
-    pub fn open(&self, aad: &str, sealed: &[u8]) -> Result<Vec<u8>, CredentialError> {
+    pub fn open(&self, aad: &str, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, CredentialError> {
         let (&version, rest) = sealed.split_first().ok_or(CredentialError::Malformed)?;
         if version != VERSION || rest.len() <= NONCE_LEN {
             return Err(CredentialError::Malformed);
@@ -103,8 +104,58 @@ impl CredentialStore {
         let (nonce, ciphertext) = rest.split_at(NONCE_LEN);
         self.cipher
             .decrypt(Nonce::from_slice(nonce), Payload { msg: ciphertext, aad: aad.as_bytes() })
+            .map(Zeroizing::new)
             .map_err(|_| CredentialError::Undecryptable)
     }
+}
+
+#[cfg(unix)]
+fn check_key_permissions(path: &Path, f: &std::fs::File) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = f.metadata() {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            if std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).is_ok() {
+                tracing::warn!(path = %path.display(), old_mode = format!("{mode:04o}"), "tightened master key permissions to 0600");
+            } else {
+                tracing::warn!(path = %path.display(), mode = format!("{mode:04o}"), "master key is readable by group/others; set chmod 600");
+            }
+        }
+    }
+}
+
+/// Write a new key to a 0600 temp file, fsync it, link/rename into place,
+/// and fsync the directory so a power cut never leaves a truncated key.
+fn write_key_atomically(path: &Path, key: &[u8; 32]) -> io::Result<()> {
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let tmp = path.with_extension(format!("key.tmp-{}-{nanos}", std::process::id()));
+    let write_res = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(&tmp)?;
+        f.write_all(key)?;
+        f.sync_all()?;
+        drop(f);
+        // `hard_link` refuses to clobber an existing file if another process raced us.
+        match std::fs::hard_link(&tmp, path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+            Err(_) => std::fs::rename(&tmp, path)?,
+        }
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
 }
 
 #[cfg(test)]
@@ -119,7 +170,7 @@ mod tests {
     fn round_trip() {
         let s = store();
         let sealed = s.seal("camera:a:password", b"hunter2").unwrap();
-        assert_eq!(s.open("camera:a:password", &sealed).unwrap(), b"hunter2");
+        assert_eq!(s.open("camera:a:password", &sealed).unwrap().as_slice(), b"hunter2");
     }
 
     #[test]
@@ -163,12 +214,18 @@ mod tests {
         let a = CredentialStore::load_or_create(&dir.join(KEY_FILE)).unwrap();
         let sealed = a.seal("k", b"v").unwrap();
         let b = CredentialStore::load_or_create(&dir.join(KEY_FILE)).unwrap();
-        assert_eq!(b.open("k", &sealed).unwrap(), b"v");
+        assert_eq!(b.open("k", &sealed).unwrap().as_slice(), b"v");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.join(KEY_FILE)).unwrap().permissions().mode() & 0o777;
+            let key_path = dir.join(KEY_FILE);
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
+            // Overly permissive existing key gets tightened back to 0600 on load.
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let _ = CredentialStore::load_or_create(&key_path).unwrap();
+            let tightened = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(tightened, 0o600);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

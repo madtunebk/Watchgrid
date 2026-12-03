@@ -16,7 +16,7 @@ pub fn split(url: &str) -> Split {
     let url = url.trim();
     let clean = |u: &str| Split { url: u.to_string(), username: None, password: None };
     let Some((scheme, rest)) = url.split_once("://") else { return clean(url) };
-    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, path) = rest.split_at(authority_end);
     let Some((userinfo, host)) = authority.rsplit_once('@') else { return clean(url) };
     let (user, pass) = match userinfo.split_once(':') {
@@ -37,7 +37,10 @@ fn decode(s: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(b) = u8::from_str_radix(hex, 16)
         {
             out.push(b);
             i += 3;
@@ -55,14 +58,14 @@ mod tests {
 
     #[test]
     fn plain_urls_are_untouched() {
-        let s = split("rtsp://192.168.1.26:554/stream1");
-        assert_eq!(s, Split { url: "rtsp://192.168.1.26:554/stream1".into(), username: None, password: None });
+        let s = split("rtsp://192.168.1.100:554/stream1");
+        assert_eq!(s, Split { url: "rtsp://192.168.1.100:554/stream1".into(), username: None, password: None });
     }
 
     #[test]
     fn credentials_are_extracted() {
-        let s = split("rtsp://admin:s3cret@192.168.1.26:554/Streaming/Channels/101");
-        assert_eq!(s.url, "rtsp://192.168.1.26:554/Streaming/Channels/101");
+        let s = split("rtsp://admin:s3cret@192.168.1.100:554/Streaming/Channels/101");
+        assert_eq!(s.url, "rtsp://192.168.1.100:554/Streaming/Channels/101");
         assert_eq!(s.username.as_deref(), Some("admin"));
         assert_eq!(s.password.as_deref(), Some("s3cret"));
     }
@@ -89,5 +92,16 @@ mod tests {
     #[test]
     fn at_sign_in_path_is_not_userinfo() {
         assert_eq!(split("rtsp://cam.local/live@1").url, "rtsp://cam.local/live@1");
+        assert_eq!(split("rtsp://cam.local?token=a@b").url, "rtsp://cam.local?token=a@b");
+        assert_eq!(split("rtsp://cam.local#a@b").url, "rtsp://cam.local#a@b");
+    }
+
+    #[test]
+    fn percent_before_multibyte_utf8_does_not_panic() {
+        let s = split("rtsp://user:%€@cam.local/live");
+        assert_eq!(s.url, "rtsp://cam.local/live");
+        assert_eq!(s.password.as_deref(), Some("%€"));
+        let s2 = split("rtsp://user:%aé@cam.local/live");
+        assert_eq!(s2.password.as_deref(), Some("%aé"));
     }
 }

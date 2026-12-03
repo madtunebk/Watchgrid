@@ -8,7 +8,7 @@ use sqlx::PgPool;
 use tokio::sync::{Notify, broadcast, watch};
 
 use super::facts::FactsCache;
-use super::preroll::Preroll;
+use super::preroll::{Preroll, PrerollLease};
 use super::audio::AudioFrame;
 use super::{FeedState, Frame, StreamKind, feed};
 use crate::credentials::CredentialStore;
@@ -29,7 +29,7 @@ pub struct Channels {
     /// Camera settings changed: drop the session and reconnect.
     pub reload: Notify,
     /// Recent frames for pre-record (empty unless requested).
-    pub preroll: Preroll,
+    pub preroll: Arc<Preroll>,
 }
 
 /// A viewer's handle on a feed.
@@ -38,6 +38,7 @@ pub struct Subscription {
     /// Unread audio costs nothing: old packets are simply overwritten.
     pub audio: broadcast::Receiver<AudioFrame>,
     pub state: watch::Receiver<FeedState>,
+    _preroll: Option<PrerollLease>,
 }
 
 pub struct MediaHub {
@@ -75,47 +76,57 @@ impl MediaHub {
 
     /// Join the feed for a camera stream, starting it if needed.
     pub fn subscribe(self: &Arc<Self>, camera_id: &str, kind: StreamKind) -> Subscription {
-        let key = self.key(camera_id, kind);
-        let mut feeds = self.feeds.lock().expect("media hub lock");
-        let channels = feeds.entry(key.clone()).or_insert_with(|| {
-            let channels = Arc::new(Channels {
-                frames: broadcast::channel(FRAME_BUFFER).0,
-                audio: broadcast::channel(AUDIO_BUFFER).0,
-                state: watch::channel(FeedState::Connecting).0,
-                reload: Notify::new(),
-                preroll: Preroll::default(),
-            });
-            tokio::spawn(feed::run(self.clone(), key, channels.clone()));
-            channels
-        });
-        Subscription { frames: channels.frames.subscribe(), audio: channels.audio.subscribe(), state: channels.state.subscribe() }
+        self.subscribe_inner(camera_id, kind, 0)
     }
 
-    /// Join a feed and keep `keep_secs` of recent frames for pre-record.
+    /// Join a feed and keep `keep_secs` of recent frames for pre-record until
+    /// this subscription is dropped.
     pub fn subscribe_with_preroll(self: &Arc<Self>, camera_id: &str, kind: StreamKind, keep_secs: u32) -> Subscription {
-        let sub = self.subscribe(camera_id, kind);
-        if let Some(ch) = self.feeds.lock().expect("media hub lock").get(&self.key(camera_id, kind)) {
-            ch.preroll.set_keep(keep_secs);
-        }
-        sub
+        self.subscribe_inner(camera_id, kind, keep_secs)
+    }
+
+    fn subscribe_inner(self: &Arc<Self>, camera_id: &str, kind: StreamKind, keep_secs: u32) -> Subscription {
+        let key = self.key(camera_id, kind);
+        let channels = {
+            let mut feeds = self.feeds.lock().expect("media hub lock");
+            feeds
+                .entry(key.clone())
+                .or_insert_with(|| {
+                    let channels = Arc::new(Channels {
+                        frames: broadcast::channel(FRAME_BUFFER).0,
+                        audio: broadcast::channel(AUDIO_BUFFER).0,
+                        state: watch::channel(FeedState::Connecting).0,
+                        reload: Notify::new(),
+                        preroll: Arc::new(Preroll::default()),
+                    });
+                    tokio::spawn(feed::run(self.clone(), key, channels.clone()));
+                    channels
+                })
+                .clone()
+        };
+        let lease = (keep_secs > 0).then(|| channels.preroll.acquire(keep_secs));
+        Subscription { frames: channels.frames.subscribe(), audio: channels.audio.subscribe(), state: channels.state.subscribe(), _preroll: lease }
     }
 
     /// The last `secs` of frames (from a keyframe), if pre-record is kept.
     pub fn preroll(&self, camera_id: &str, kind: StreamKind, secs: u32) -> Vec<Frame> {
-        let feeds = self.feeds.lock().expect("media hub lock");
-        feeds.get(&self.key(camera_id, kind)).map(|ch| ch.preroll.snapshot(secs)).unwrap_or_default()
+        let key = self.key(camera_id, kind);
+        let ch = self.feeds.lock().expect("media hub lock").get(&key).cloned();
+        ch.map(|ch| ch.preroll.snapshot(secs)).unwrap_or_default()
     }
 
     /// Pre-record audio from `from_pts` on (the clip's first video frame).
     pub fn preroll_audio(&self, camera_id: &str, kind: StreamKind, from_pts: i64) -> Vec<AudioFrame> {
-        let feeds = self.feeds.lock().expect("media hub lock");
-        feeds.get(&self.key(camera_id, kind)).map(|ch| ch.preroll.audio_since(from_pts)).unwrap_or_default()
+        let key = self.key(camera_id, kind);
+        let ch = self.feeds.lock().expect("media hub lock").get(&key).cloned();
+        ch.map(|ch| ch.preroll.audio_since(from_pts)).unwrap_or_default()
     }
 
     /// A running feed's state; `None` when nobody uses that stream.
     pub fn feed_state(&self, camera_id: &str, kind: StreamKind) -> Option<FeedState> {
-        let feeds = self.feeds.lock().expect("media hub lock");
-        feeds.get(&self.key(camera_id, kind)).map(|ch| ch.state.borrow().clone())
+        let key = self.key(camera_id, kind);
+        let ch = self.feeds.lock().expect("media hub lock").get(&key).cloned();
+        ch.map(|ch| ch.state.borrow().clone())
     }
 
     /// Put a stream's state and facts on a camera's `stream`: `Active` with
@@ -191,7 +202,7 @@ mod tests {
             audio: broadcast::channel(1).0,
             state: watch::channel(state).0,
             reload: Notify::new(),
-            preroll: Preroll::default(),
+            preroll: Arc::new(Preroll::default()),
         });
         hub.feeds.lock().unwrap().insert(("cam".into(), StreamKind::Sub), channels);
         hub

@@ -168,8 +168,8 @@ struct Protect {
 /// from the events each time, so unprotecting one event never exposes a
 /// clip another protected event shares).
 async fn protect(State(s): State<AppState>, Path(id): Path<String>, Json(body): Json<Protect>) -> ApiResult<StatusCode> {
-    let event = repo::get(&s.db, &id).await?.ok_or_else(|| ApiError::not_found("Event"))?;
     let mut tx = s.db.begin().await?;
+    let event = repo::get(&mut *tx, &id).await?.ok_or_else(|| ApiError::not_found("Event"))?;
     // Wait for a delete of the clip in progress, so none can start from a
     // stale view of the protection.
     if let Some(r) = &event.recording_id {
@@ -189,14 +189,18 @@ async fn protect(State(s): State<AppState>, Path(id): Path<String>, Json(body): 
 /// may share the clip, and the video has its own delete in Recordings.
 /// Refused while protected or while the detection is still going on.
 async fn remove(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<StatusCode> {
-    let event = repo::get(&s.db, &id).await?.ok_or_else(|| ApiError::not_found("Event"))?;
-    if event.protected {
-        return Err(ApiError::conflict("This event is protected. Remove protection before deleting it."));
+    if !repo::delete(&s.db, &id).await? {
+        let Some(event) = repo::get(&s.db, &id).await? else {
+            return Err(ApiError::not_found("Event"));
+        };
+        if event.protected {
+            return Err(ApiError::conflict("This event is protected. Remove protection before deleting it."));
+        }
+        if event.end_time.is_none() && event.recording_id.is_some() {
+            return Err(ApiError::conflict("This event is still going on. Delete it once it has ended."));
+        }
+        return Err(ApiError::not_found("Event"));
     }
-    if event.end_time.is_none() && event.recording_id.is_some() {
-        return Err(ApiError::conflict("This event is still going on. Delete it once it has ended."));
-    }
-    repo::delete(&s.db, &id).await?;
     tracing::info!(event = %id, "event deleted");
     s.bus.publish(BusEvent::EventsChanged);
     // The clip lost an event (and maybe its protection).

@@ -76,10 +76,27 @@ fn read_chunks(f: tokio::fs::File, progress: impl Fn(u64) + Send + Sync + 'stati
     })
 }
 
+/// Cap remote error bodies so a misbehaving server cannot OOM the worker.
+const MAX_ERROR_BODY: usize = 64 * 1024;
+
+pub(super) async fn read_error_body(mut resp: reqwest::Response) -> String {
+    let mut buf = Vec::new();
+    while buf.len() < MAX_ERROR_BODY {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = (MAX_ERROR_BODY - buf.len()).min(chunk.len());
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 /// "HTTP 403: <reason>" from a failed response.
 async fn failure(what: &str, resp: reqwest::Response) -> String {
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let body = read_error_body(resp).await;
     describe_failure(what, status, &body)
 }
 
@@ -95,11 +112,13 @@ fn describe_failure(what: &str, status: reqwest::StatusCode, body: &str) -> Stri
 
 /// The `<Message>` of an S3 error, or a trimmed body.
 fn extract_message(body: &str) -> String {
-    if let (Some(a), Some(b)) = (body.find("<Message>"), body.find("</Message>")) {
-        return body[a + 9..b].to_string();
-    }
-    if let (Some(a), Some(b)) = (body.find("<s:message>"), body.find("</s:message>")) {
-        return body[a + 11..b].to_string();
+    for (open, close) in [("<Message>", "</Message>"), ("<s:message>", "</s:message>")] {
+        if let Some(a) = body.find(open) {
+            let start = a + open.len();
+            if let Some(rel) = body[start..].find(close) {
+                return body[start..start + rel].to_string();
+            }
+        }
     }
     body.chars().filter(|c| !c.is_control()).take(160).collect::<String>().trim().to_string()
 }
@@ -141,7 +160,7 @@ fn plain(chain: &str, timeout: bool) -> String {
 
 #[cfg(test)]
 mod plain_errors {
-    use super::plain;
+    use super::{extract_message, plain};
 
     #[test]
     fn common_failures_read_plainly() {
@@ -149,6 +168,13 @@ mod plain_errors {
         assert_eq!(plain("error sending request: dns error: failed to lookup address information", false), "server name not found");
         assert_eq!(plain("error sending request: operation timed out", true), "the server didn't answer in time");
         assert_eq!(plain("something new", false), "something new");
+    }
+
+    #[test]
+    fn extract_message_handles_normal_and_inverted_tags() {
+        assert_eq!(extract_message("<Error><Message>Access Denied</Message></Error>"), "Access Denied");
+        assert_eq!(extract_message("</Message><Message>unclosed"), "</Message><Message>unclosed");
+        assert_eq!(extract_message("</s:message><s:message>ok</s:message>"), "ok");
     }
 }
 

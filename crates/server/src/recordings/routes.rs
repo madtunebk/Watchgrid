@@ -119,8 +119,12 @@ async fn remove(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<
 /// Protected recordings are never deleted by retention. This is the manual
 /// protection; protected events keep protecting the clip regardless.
 async fn protect(State(s): State<AppState>, Path(id): Path<String>, Json(body): Json<Protect>) -> ApiResult<StatusCode> {
-    repo::get(&s.db, &id).await?.ok_or_else(|| ApiError::not_found("Recording"))?;
-    repo::set_protected(&s.db, &id, body.protected).await?;
+    let mut tx = s.db.begin().await?;
+    super::lock_clip(&mut tx, &id).await?;
+    if !repo::set_protected(&mut *tx, &id, body.protected).await? {
+        return Err(ApiError::not_found("Recording"));
+    }
+    tx.commit().await?;
     s.bus.publish(BusEvent::RecordingsChanged);
     if body.protected {
         s.exports.on_recording_protected(&id, None).await;

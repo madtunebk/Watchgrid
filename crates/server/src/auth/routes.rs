@@ -12,7 +12,7 @@ use serde::Deserialize;
 use watchgrid_model::{Role, Session, User};
 use zeroize::Zeroizing;
 
-use super::guard::{CurrentUser, cookie_token, session_lifetime};
+use super::guard::{CurrentUser, cookie_token, require_admin, session_lifetime};
 use super::{COOKIE, password, sessions, users};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -38,7 +38,7 @@ fn peer_ip(peer: Option<Extension<ConnectInfo<SocketAddr>>>) -> IpAddr {
     peer.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |Extension(ConnectInfo(a))| a.ip())
 }
 
-fn session_cookie(token: &str, max_age_secs: i64, https: bool) -> HeaderValue {
+pub(super) fn session_cookie(token: &str, max_age_secs: i64, https: bool) -> HeaderValue {
     let secure = if always_secure() || https { "; Secure" } else { "" };
     let value = format!("{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age_secs}{secure}");
     HeaderValue::from_str(&value).expect("cookie is ASCII")
@@ -66,24 +66,30 @@ async fn login(
     if no_users(&s).await? {
         return Err(ApiError::no_users());
     }
-    if s.login_limiter.blocked(ip) {
+    let Some(attempt) = s.login_limiter.begin(ip) else {
         return Err(ApiError::too_many("Too many failed sign-ins. Try again in a few minutes."));
-    }
+    };
     let username = c.username.trim().to_lowercase();
     let user = users::find(&s.db, &username).await?;
-    let ok = match &user {
-        Some(u) => password::verify(&c.password, &u.password_hash) && u.enabled,
+    // Argon2id is CPU-heavy: run on the blocking pool so login bursts cannot starve Tokio workers.
+    let pw = c.password;
+    let hash = user.as_ref().map(|u| u.password_hash.clone());
+    let enabled = user.as_ref().is_some_and(|u| u.enabled);
+    let ok = tokio::task::spawn_blocking(move || match hash {
+        Some(h) => password::verify(&pw, &h) && enabled,
         None => {
-            password::verify_dummy(&c.password);
+            password::verify_dummy(&pw);
             false
         }
-    };
+    })
+    .await
+    .map_err(ApiError::internal)?;
     let Some(user) = user.filter(|_| ok) else {
-        s.login_limiter.failed(ip);
+        attempt.failed();
         tracing::warn!(%ip, username = %username, "failed sign-in");
         return Err(ApiError::invalid_credentials());
     };
-    s.login_limiter.succeeded(ip);
+    attempt.succeeded();
 
     // A fresh token on every sign-in (session rotation); an old cookie
     // from this browser is ended.
@@ -92,6 +98,7 @@ async fn login(
         && let Ok(Some(a)) = sessions::find(&s.db, &old).await
     {
         let _ = sessions::delete(&s.db, &a.session_id).await;
+        s.ws_sessions.revoke_session(&a.session_id);
     }
     let lifetime = session_lifetime(&s).await;
     let client: String = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("unknown").chars().take(200).collect();
@@ -117,6 +124,7 @@ async fn logout(State(s): State<AppState>, peer: Option<Extension<ConnectInfo<So
         && let Some(a) = sessions::find(&s.db, &token).await?
     {
         sessions::delete(&s.db, &a.session_id).await?;
+        s.ws_sessions.revoke_session(&a.session_id);
         tracing::info!(username = %a.username, "signed out");
     }
     let mut resp = StatusCode::NO_CONTENT.into_response();
@@ -133,10 +141,6 @@ async fn current(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<Jso
     let active = sessions::find(&s.db, &token).await?.ok_or_else(ApiError::unauthenticated)?;
     let user = users::find(&s.db, &active.username).await?.ok_or_else(ApiError::unauthenticated)?;
     Ok(Json(user.public()))
-}
-
-fn require_admin(me: &CurrentUser) -> ApiResult<()> {
-    if me.role == Role::Admin { Ok(()) } else { Err(ApiError::forbidden("Only administrators can see this")) }
 }
 
 /// Read-only list for administrators.
@@ -162,6 +166,7 @@ async fn revoke(State(s): State<AppState>, Extension(me): Extension<CurrentUser>
         require_admin(&me)?;
     }
     sessions::delete(&s.db, &id).await?;
+    s.ws_sessions.revoke_session(&id);
     tracing::info!(by = %me.username, session = %id, "session revoked");
     Ok(StatusCode::NO_CONTENT)
 }

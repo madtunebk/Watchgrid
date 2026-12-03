@@ -10,9 +10,11 @@
 //! recording stores the root it was written under, so older clips stay
 //! playable where they are.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 
@@ -56,15 +58,45 @@ impl RecordingFiles {
         crate::storage::location::probe(&partial)
     }
 
-    /// Create the directories and report files left by an interrupted run.
+    /// Create the directories and clean up incomplete `.mp4.part` /
+    /// `.faststart` leftovers from an interrupted previous run.
     pub fn prepare(&self) -> io::Result<()> {
-        let partial = self.root().join(PARTIAL_DIR);
-        Self::prepare_root(&self.root())?;
-        let leftovers = std::fs::read_dir(&partial)?.filter_map(Result::ok).count();
-        if leftovers > 0 {
-            tracing::warn!("{leftovers} incomplete recording file(s) from an interrupted run in {}", partial.display());
+        let root = self.root();
+        Self::prepare_root(&root)?;
+        let removed = Self::prune_stale_partials(&root, &HashSet::new(), Duration::ZERO);
+        if removed > 0 {
+            tracing::warn!("removed {removed} incomplete recording file(s) from an interrupted run in {}", root.join(PARTIAL_DIR).display());
         }
         Ok(())
+    }
+
+    /// Remove `.partial/<id>.mp4.part` and `.partial/<id>.mp4.faststart`
+    /// files whose recording ID is not in `active` and whose mtime is at
+    /// least `min_age` old.
+    pub fn prune_stale_partials(root: &Path, active: &HashSet<String>, min_age: Duration) -> usize {
+        let partial = root.join(PARTIAL_DIR);
+        let Ok(entries) = std::fs::read_dir(&partial) else { return 0 };
+        let now = SystemTime::now();
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            let id = name.strip_suffix(".mp4.part").or_else(|| name.strip_suffix(".mp4.faststart"));
+            let Some(id) = id else { continue };
+            if active.contains(id) {
+                continue;
+            }
+            if !min_age.is_zero() {
+                let age = entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| now.duration_since(t).ok());
+                if age.is_none_or(|a| a < min_age) {
+                    continue;
+                }
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// Where a recording is written while in progress, under `root`.
@@ -139,5 +171,22 @@ mod tests {
     fn final_paths_group_by_camera_and_day() {
         let start = "2026-09-24T21:08:16Z".parse().unwrap();
         assert_eq!(RecordingFiles::final_relative("cam-a", "rec-1", start), "cam-a/2026-09-24/rec-1.mp4");
+    }
+
+    #[test]
+    fn prune_stale_partials_skips_active_and_removes_orphans() {
+        let dir = std::env::temp_dir().join(format!("wg-partials-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let partial = dir.join(PARTIAL_DIR);
+        std::fs::create_dir_all(&partial).unwrap();
+        std::fs::write(partial.join("rec-live.mp4.part"), b"x").unwrap();
+        std::fs::write(partial.join("rec-orphan.mp4.part"), b"x").unwrap();
+        std::fs::write(partial.join("rec-orphan.mp4.faststart"), b"x").unwrap();
+        let active = HashSet::from(["rec-live".to_string()]);
+        assert_eq!(RecordingFiles::prune_stale_partials(&dir, &active, Duration::ZERO), 2);
+        assert!(partial.join("rec-live.mp4.part").exists());
+        assert!(!partial.join("rec-orphan.mp4.part").exists());
+        assert!(!partial.join("rec-orphan.mp4.faststart").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

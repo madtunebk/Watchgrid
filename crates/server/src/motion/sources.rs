@@ -76,6 +76,7 @@ impl Detections {
     }
 
     /// End everything `source` saw on `camera` (it stopped or lost contact).
+    #[cfg(test)]
     pub fn end_all(&self, camera: &str, source: Source, at: DateTime<Utc>) {
         let kinds: Vec<EventType> = {
             let active = self.active.lock().expect("detections lock");

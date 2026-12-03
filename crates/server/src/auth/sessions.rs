@@ -72,7 +72,7 @@ pub async fn purge_expired(db: &PgPool) -> sqlx::Result<u64> {
 pub async fn list(db: &PgPool, user_id: Option<i64>) -> sqlx::Result<Vec<(String, String, String, String, DateTime<Utc>)>> {
     sqlx::query_as(
         "SELECT s.id, u.username, s.client, s.address, s.last_seen FROM sessions s JOIN users u ON u.id = s.user_id
-         WHERE s.expires_at > now() AND ($1::bigint IS NULL OR s.user_id = $1) ORDER BY s.last_seen DESC",
+         WHERE s.expires_at > now() AND ($1::bigint IS NULL OR s.user_id = $1) ORDER BY s.last_seen DESC LIMIT 500",
     )
     .bind(user_id)
     .fetch_all(db)
@@ -82,4 +82,18 @@ pub async fn list(db: &PgPool, user_id: Option<i64>) -> sqlx::Result<Vec<(String
 /// Owner of a session.
 pub async fn owner(db: &PgPool, session_id: &str) -> sqlx::Result<Option<i64>> {
     sqlx::query_scalar("SELECT user_id FROM sessions WHERE id = $1").bind(session_id).fetch_optional(db).await
+}
+
+/// Whether a session is still valid and its user still enabled (used by
+/// long-lived WebSockets to notice out-of-process CLI disables/password
+/// resets and session expiry).
+pub async fn is_active(db: &PgPool, session_id: &str) -> sqlx::Result<bool> {
+    let active: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id
+         WHERE s.id = $1 AND s.expires_at > now() AND u.enabled",
+    )
+    .bind(session_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(active.is_some())
 }

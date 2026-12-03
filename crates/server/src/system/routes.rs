@@ -2,12 +2,13 @@
 
 use axum::extract::{Query, State};
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use watchgrid_model::{CameraStatus, LogEntry, LogLevel, LogQuery, ServerHealth, ServerInfo, SystemStatus};
 
 use super::health;
 
+use crate::auth::{CurrentUser, require_admin};
 use crate::cameras;
 use crate::error::ApiResult;
 use crate::state::AppState;
@@ -68,6 +69,7 @@ struct LogParams {
     limit: Option<u32>,
 }
 
-async fn logs(State(s): State<AppState>, Query(p): Query<LogParams>) -> Json<Vec<LogEntry>> {
-    Json(s.logs.query(&LogQuery { min_level: p.min_level, search: p.search, limit: p.limit }))
+async fn logs(State(s): State<AppState>, Extension(me): Extension<CurrentUser>, Query(p): Query<LogParams>) -> ApiResult<Json<Vec<LogEntry>>> {
+    require_admin(&me)?;
+    Ok(Json(s.logs.query(&LogQuery { min_level: p.min_level, search: p.search, limit: p.limit })))
 }

@@ -30,7 +30,7 @@ async fn store_page_and_mark_read(db: PgPool) {
     repo::insert(&db, &draft("second", NotificationLevel::Error)).await.unwrap();
     assert_eq!(titles(&db, me, false).await, ["second", "first"], "newest first");
 
-    repo::mark_read(&db, me, Some(&[a.id.clone()])).await.unwrap();
+    repo::mark_read(&db, me, Some(std::slice::from_ref(&a.id))).await.unwrap();
     let page = repo::page(&db, me, &unread(true), 10, 0).await.unwrap();
     assert_eq!((page.total, page.unread), (1, 1));
     assert_eq!(titles(&db, me, true).await, ["second"], "unread only");
@@ -63,7 +63,7 @@ async fn read_is_per_user(db: PgPool) {
     repo::mark_read(&db, ana, None).await.unwrap();
     assert_eq!(repo::page(&db, ana, &unread(false), 10, 0).await.unwrap().unread, 0);
     assert_eq!(repo::page(&db, dan, &unread(false), 10, 0).await.unwrap().unread, 2, "dan hasn't read anything");
-    repo::bulk(&db, dan, &[a.id.clone()], NotificationBulkAction::Read).await.unwrap();
+    repo::bulk(&db, dan, std::slice::from_ref(&a.id), NotificationBulkAction::Read).await.unwrap();
     repo::bulk(&db, ana, &[a.id], NotificationBulkAction::Unread).await.unwrap();
     assert_eq!(titles(&db, dan, true).await, ["b"]);
     assert_eq!(titles(&db, ana, true).await, ["a"], "each has their own");

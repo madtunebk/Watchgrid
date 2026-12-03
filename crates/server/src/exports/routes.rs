@@ -6,13 +6,14 @@ use std::time::Instant;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use watchgrid_model::{AutoUpload, ConnectionProbe, ExportJob, ExportTarget, ExportTargetInput, ExportTargetSettings};
 
 use super::providers::{Provider, TargetConfig};
 use super::repo::{self, StoredTarget};
 use super::service::secret_aad;
+use crate::auth::{CurrentUser, require_admin};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
@@ -30,7 +31,8 @@ pub fn router() -> Router<AppState> {
         .route("/jobs/{id}/cancel", post(cancel_job))
 }
 
-async fn list(State(s): State<AppState>) -> ApiResult<Json<Vec<ExportTarget>>> {
+async fn list(State(s): State<AppState>, Extension(me): Extension<CurrentUser>) -> ApiResult<Json<Vec<ExportTarget>>> {
+    require_admin(&me)?;
     Ok(Json(repo::targets(&s.db).await?.iter().map(StoredTarget::public).collect()))
 }
 
@@ -88,7 +90,8 @@ async fn create(State(s): State<AppState>, Json(input): Json<ExportTargetInput>)
 }
 
 /// The saved settings for the edit form (never the secret).
-async fn settings(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<ExportTargetSettings>> {
+async fn settings(State(s): State<AppState>, Extension(me): Extension<CurrentUser>, Path(id): Path<String>) -> ApiResult<Json<ExportTargetSettings>> {
+    require_admin(&me)?;
     let target = repo::target_by_id(&s.db, &id).await?.ok_or_else(|| ApiError::not_found("Export destination"))?;
     Ok(Json(target.settings()))
 }
@@ -104,7 +107,7 @@ fn edit_secret(s: &AppState, saved: &StoredTarget, input: &ExportTargetInput) ->
         return Err(ApiError::invalid("Enter the secret again: a saved secret is only sent to the server it was saved for"));
     }
     let secret = s.credentials.open(&secret_aad(&saved.id), enc).map_err(ApiError::internal)?;
-    String::from_utf8(secret).map_err(ApiError::internal)
+    std::str::from_utf8(&secret).map(str::to_string).map_err(ApiError::internal)
 }
 
 /// A saved destination, checked before its edit is applied.
@@ -184,6 +187,7 @@ async fn reconnect(State(s): State<AppState>, Path(id): Path<String>) -> ApiResu
 }
 
 async fn remove(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    s.exports.cancel_target(&id).await;
     if !repo::delete_target(&s.db, &id).await? {
         return Err(ApiError::not_found("Export destination"));
     }

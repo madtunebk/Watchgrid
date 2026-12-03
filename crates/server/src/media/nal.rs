@@ -42,7 +42,8 @@ fn split(data: &[u8]) -> Option<Vec<(usize, usize)>> {
     let mut i = 0;
     while i < data.len() {
         let len = u32::from_be_bytes(data.get(i..i + 4)?.try_into().ok()?) as usize;
-        let (start, end) = (i + 4, i + 4 + len);
+        let start = i.checked_add(4)?;
+        let end = start.checked_add(len)?;
         if end > data.len() || len == 0 {
             return None;
         }
@@ -75,6 +76,8 @@ mod tests {
         assert_eq!(strip_sei(clean.clone()), clean);
         let broken = vec![0, 0, 0, 9, 0x06, 1];
         assert_eq!(strip_sei(broken.clone()), broken, "lengths don't add up: untouched");
+        let huge = vec![0xff, 0xff, 0xff, 0xff, 0x06, 1];
+        assert_eq!(strip_sei(huge.clone()), huge, "overflowing NAL length must not panic");
     }
 
     #[test]

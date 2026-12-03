@@ -131,7 +131,7 @@ mod tests {
         let gone = recordings(Path::new("/nonexistent/watchgrid"), Some(10.0));
         assert_eq!(gone.level, CheckLevel::Error);
 
-        assert_eq!(ServerHealth::of(&[ok.clone()]), ServerHealth::Running);
+        assert_eq!(ServerHealth::of(std::slice::from_ref(&ok)), ServerHealth::Running);
         assert_eq!(ServerHealth::of(&[ok.clone(), recordings(&dir, Some(97.0))]), ServerHealth::Degraded);
         assert_eq!(ServerHealth::of(&[ok, recordings(&dir, Some(97.0)), gone]), ServerHealth::Stopped);
 

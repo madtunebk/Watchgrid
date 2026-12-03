@@ -42,7 +42,22 @@ pub fn router(state: AppState, ui_dir: &Path) -> Router {
         .fallback_service(ServeDir::new(ui_dir).fallback(ServeFile::new(ui_dir.join("index.html"))))
         .layer(axum::middleware::from_fn(ui_caching));
 
-    Router::new().nest("/api/v1", api).fallback_service(ui).with_state(state)
+    Router::new()
+        .nest("/api/v1", api)
+        .fallback_service(ui)
+        .layer(axum::middleware::from_fn(security_headers))
+        .with_state(state)
+}
+
+/// Defensive headers on every HTTP response (API and UI alike).
+async fn security_headers(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::http::{HeaderName, HeaderValue, header};
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(HeaderName::from_static("referrer-policy"), HeaderValue::from_static("same-origin"));
+    res
 }
 
 /// After an update the browser must load the new app without a hard
@@ -100,5 +115,16 @@ mod tests {
         assert_eq!(cache("/app.js?v=abc123").await.as_deref(), Some("public, max-age=31536000, immutable"));
         assert_eq!(cache("/app.js").await, None, "not versioned: browser's own rules");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn every_response_carries_security_headers() {
+        let app = Router::new()
+            .route("/health", get(health))
+            .layer(axum::middleware::from_fn(security_headers));
+        let res = app.oneshot(Request::get("/health").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.headers().get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()), Some("nosniff"));
+        assert_eq!(res.headers().get(header::X_FRAME_OPTIONS).and_then(|v| v.to_str().ok()), Some("DENY"));
+        assert_eq!(res.headers().get("referrer-policy").and_then(|v| v.to_str().ok()), Some("same-origin"));
     }
 }

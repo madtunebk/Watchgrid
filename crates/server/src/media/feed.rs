@@ -19,6 +19,9 @@ const LINGER: Duration = Duration::from_secs(5);
 /// A session with audio that fails this soon (some Tapo firmware drops the
 /// connection at PLAY once audio is set up) is retried without audio.
 const AUDIO_TRIAL: Duration = Duration::from_secs(15);
+/// If a connected camera delivers no video/audio frames for this long,
+/// reconnect instead of hanging on a dead TCP stream.
+const STALL_TIMEOUT: Duration = Duration::from_secs(20);
 const TICK: Duration = Duration::from_secs(1);
 /// Frame rate and bitrate are measured over this long.
 const RATE_WINDOW: Duration = Duration::from_secs(2);
@@ -33,25 +36,32 @@ pub async fn run(hub: Arc<MediaHub>, key: Key, ch: Arc<Channels>) {
     let mut audio = kind == StreamKind::Main;
     loop {
         let started = Instant::now();
-        let reason = match open(&hub, id, kind, audio).await {
-            Err(e) => e,
+        let (reason, audio_implicated) = match open(&hub, id, kind, audio).await {
+            Err(e) => {
+                // Only blame audio if PLAY itself failed (after audio SETUP);
+                // a DESCRIBE/connect error or disabled camera must not disable audio.
+                let implicated = audio && e.starts_with("PLAY failed");
+                (e, implicated)
+            }
             Ok(opened) => {
+                let had_audio = opened.audio.is_some();
                 attempt = 0;
                 tracing::info!(camera = %id, ?kind, "live feed started");
                 match pump(&hub, &key, &ch, opened, &mut idle).await {
-                    PumpEnd::Failed(reason) => reason,
+                    PumpEnd::Failed(reason) => (reason, had_audio),
                     PumpEnd::Idle => break, // no viewers left
                     // New settings: reconnect right away; not an outage.
                     PumpEnd::Reload => {
                         tracing::info!(camera = %id, ?kind, "reconnecting with new settings");
                         ch.state.send_replace(FeedState::Connecting);
                         attempt = 0;
+                        audio = kind == StreamKind::Main;
                         continue;
                     }
                 }
             }
         };
-        if audio && started.elapsed() < AUDIO_TRIAL {
+        if audio && audio_implicated && started.elapsed() < AUDIO_TRIAL {
             audio = false;
             tracing::warn!(camera = %id, ?kind, "stream failed with audio ({reason}); continuing without audio");
             ch.state.send_replace(FeedState::Connecting);
@@ -61,13 +71,22 @@ pub async fn run(hub: Arc<MediaHub>, key: Key, ch: Arc<Channels>) {
         tracing::debug!(camera = %id, ?kind, "live feed failed: {reason}");
         ch.state.send_replace(FeedState::Failed(reason));
 
-        // Back off, but keep checking whether anyone still watches.
+        // Back off, waking immediately on camera reload or once idle expires.
         let until = Instant::now() + backoff::delay(attempt);
         while Instant::now() < until {
-            tokio::time::sleep(TICK).await;
-            if idle.expired(&hub, &key, &ch) {
-                tracing::info!(camera = %id, ?kind, "live feed stopped");
-                return;
+            tokio::select! {
+                () = ch.reload.notified() => {
+                    tracing::info!(camera = %id, ?kind, "reconnecting immediately after settings change");
+                    attempt = 0;
+                    audio = kind == StreamKind::Main;
+                    break;
+                }
+                () = tokio::time::sleep(TICK) => {
+                    if idle.expired(&hub, &key, &ch) {
+                        tracing::info!(camera = %id, ?kind, "live feed stopped");
+                        return;
+                    }
+                }
             }
         }
         ch.state.send_replace(FeedState::Connecting);
@@ -112,12 +131,14 @@ async fn pump(hub: &MediaHub, key: &Key, ch: &Channels, mut opened: Opened, idle
     let mut ticker = tokio::time::interval(TICK);
     // This stream's own frame rate and bitrate (kept by the hub).
     let (mut frames, mut bytes, mut window) = (0u32, 0u64, Instant::now());
+    let mut last_media = Instant::now();
     loop {
         tokio::select! {
             item = opened.stream.next() => match item {
                 None => return PumpEnd::Failed("the camera closed the stream".into()),
                 Some(Err(e)) => return PumpEnd::Failed(format!("stream error: {e}")),
                 Some(Ok(CodecItem::VideoFrame(f))) if f.stream_id() == opened.video => {
+                    last_media = Instant::now();
                     if f.has_new_parameters() || !matches!(*ch.state.borrow(), FeedState::Streaming(_)) {
                         match track_info(&opened, audio_track) {
                             Ok(Some(info)) => {
@@ -147,6 +168,7 @@ async fn pump(hub: &MediaHub, key: &Key, ch: &Channels, mut opened: Opened, idle
                     let _ = ch.frames.send(frame);
                 }
                 Some(Ok(CodecItem::AudioFrame(f))) if audio.as_ref().is_some_and(|(index, _, _)| f.stream_id() == *index) => {
+                    last_media = Instant::now();
                     let Some((_, rate, transcoder)) = audio.as_mut() else { continue };
                     let pts = rescale(f.timestamp().elapsed(), *rate);
                     for packet in transcoder.push(pts, f.data()) {
@@ -160,6 +182,9 @@ async fn pump(hub: &MediaHub, key: &Key, ch: &Channels, mut opened: Opened, idle
             _ = ticker.tick() => {
                 if idle.expired(hub, key, ch) {
                     return PumpEnd::Idle;
+                }
+                if last_media.elapsed() >= STALL_TIMEOUT {
+                    return PumpEnd::Failed(format!("stream stalled (no frames for {} s)", STALL_TIMEOUT.as_secs()));
                 }
                 let elapsed = window.elapsed();
                 if elapsed >= RATE_WINDOW {

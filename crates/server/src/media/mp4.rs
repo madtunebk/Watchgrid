@@ -9,7 +9,7 @@
 //! samples are interleaved with the video in the same `mdat`.
 
 use super::audio::AudioTrack;
-use super::boxes::{self, Media, Trak, VideoTrack, Writer};
+use super::boxes::{self, BoxError, Media, Trak, VideoTrack, Writer};
 
 /// `mdat` header: 32-bit size of 1, type, 64-bit "largesize".
 const MDAT_HEADER: u64 = 16;
@@ -145,7 +145,7 @@ impl SampleTable {
 
 /// The closing `moov` box: the video track and, if any audio was written,
 /// the Opus track (durations in 48 kHz ticks).
-pub fn moov(video: &VideoTrack, video_table: &SampleTable, audio: Option<(&AudioTrack, &SampleTable)>) -> Vec<u8> {
+pub fn moov(video: &VideoTrack, video_table: &SampleTable, audio: Option<(&AudioTrack, &SampleTable)>) -> Result<Vec<u8>, BoxError> {
     let mut w = Writer::new();
     let video_tables = |w: &mut Writer| video_table.write_tables(w);
     let mut traks = vec![Trak { media: Media::Video(video), duration: video_table.total, sample_tables: Some(&video_tables) }];
@@ -154,8 +154,8 @@ pub fn moov(video: &VideoTrack, video_table: &SampleTable, audio: Option<(&Audio
         audio_tables = move |w: &mut Writer| table.write_tables(w);
         traks.push(Trak { media: Media::Audio(track), duration: table.total, sample_tables: Some(&audio_tables) });
     }
-    boxes::moov(&mut w, &traks);
-    w.0
+    boxes::moov(&mut w, &traks)?;
+    Ok(w.0)
 }
 
 /// Run-length encode durations as (count, duration).
@@ -191,7 +191,7 @@ mod tests {
         let data_len = file.len() as u64 - start.data_start;
         let at = start.mdat_size_at as usize;
         file[at..at + 8].copy_from_slice(&mdat_size(data_len).to_be_bytes());
-        file.extend(moov(&track(), &table, None));
+        file.extend(moov(&track(), &table, None).unwrap());
         file
     }
 

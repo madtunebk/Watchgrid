@@ -30,7 +30,7 @@ impl Range {
     }
 
     fn contains(&self, ip: IpAddr) -> bool {
-        match (self.net, ip) {
+        match (self.net.to_canonical(), ip.to_canonical()) {
             (IpAddr::V4(n), IpAddr::V4(a)) => same_prefix(u128::from(u32::from(n)), u128::from(u32::from(a)), self.prefix, 32),
             (IpAddr::V6(n), IpAddr::V6(a)) => same_prefix(u128::from(n), u128::from(a), self.prefix, 128),
             _ => false,
@@ -72,26 +72,41 @@ pub fn via_https(peer: IpAddr, headers: &HeaderMap) -> bool {
 fn https_through(peer: IpAddr, headers: &HeaderMap, trusted: &[Range]) -> bool {
     trusted.iter().any(|r| r.contains(peer))
         && headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            // The nearest proxy's value is the last one.
-            .and_then(|v| v.rsplit(',').next())
+            .get_all("x-forwarded-proto")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            // The nearest proxy's value is the last one across all header lines.
+            .next_back()
             .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
 }
 
 fn resolve(peer: IpAddr, headers: &HeaderMap, trusted: &[Range]) -> IpAddr {
     let is_trusted = |ip: IpAddr| trusted.iter().any(|r| r.contains(ip));
     if !is_trusted(peer) {
-        return peer;
+        return peer.to_canonical();
     }
-    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    // Each proxy appends the address it received from: walk back from the
-    // nearest hop and stop at the first one that isn't a trusted proxy.
-    if let Some(chain) = header("x-forwarded-for") {
-        let hops: Vec<IpAddr> = chain.split(',').filter_map(|h| h.trim().parse().ok()).collect();
-        return hops.iter().rev().copied().find(|ip| !is_trusted(*ip)).or(hops.first().copied()).unwrap_or(peer);
+    // Each proxy appends the address it received from: walk back across ALL
+    // X-Forwarded-For header lines and stop at the first non-trusted hop.
+    let hops: Vec<IpAddr> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|h| h.trim().parse::<IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+        .collect();
+    if !hops.is_empty() {
+        return hops.iter().rev().copied().find(|ip| !is_trusted(*ip)).or(hops.first().copied()).unwrap_or_else(|| peer.to_canonical());
     }
-    header("x-real-ip").and_then(|v| v.trim().parse().ok()).unwrap_or(peer)
+    headers
+        .get_all("x-real-ip")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .next_back()
+        .and_then(|v| v.trim().parse::<IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+        .unwrap_or_else(|| peer.to_canonical())
 }
 
 #[cfg(test)]
@@ -147,5 +162,14 @@ mod tests {
         assert_eq!(resolve(ip("127.0.0.1"), &h, &trusted), ip("192.168.1.50"));
         let real = headers(&[("x-real-ip", "192.168.1.51")]);
         assert_eq!(resolve(ip("127.0.0.1"), &real, &trusted), ip("192.168.1.51"));
+
+        // Separate header lines (client-forged first, proxy-appended second).
+        let mut multi = HeaderMap::new();
+        multi.append("x-forwarded-for", "1.2.3.4".parse().unwrap());
+        multi.append("x-forwarded-for", "192.168.1.55".parse().unwrap());
+        multi.append("x-forwarded-proto", "https".parse().unwrap());
+        multi.append("x-forwarded-proto", "http".parse().unwrap());
+        assert_eq!(resolve(ip("::ffff:127.0.0.1"), &multi, &trusted), ip("192.168.1.55"));
+        assert!(!https_through(ip("::ffff:127.0.0.1"), &multi, &trusted));
     }
 }

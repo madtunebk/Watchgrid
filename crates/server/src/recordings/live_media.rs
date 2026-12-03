@@ -14,10 +14,21 @@ const CHUNK: u64 = 256 * 1024;
 
 /// `(first, last)` byte of a single `Range: bytes=…` request, if valid.
 fn parse_range(headers: &HeaderMap, len: u64) -> Option<(u64, u64)> {
+    if len == 0 {
+        return None;
+    }
     let spec = headers.get(header::RANGE)?.to_str().ok()?.strip_prefix("bytes=")?;
     let (a, b) = spec.split_once('-')?;
     let (first, last) = match (a.trim(), b.trim()) {
-        ("", n) => (len.checked_sub(n.parse().ok()?)?, len - 1),
+        // RFC 9110 §14.1.2: a suffix longer than the representation selects
+        // the entire representation; `-0` is unsatisfiable.
+        ("", n) => {
+            let suffix: u64 = n.parse().ok()?;
+            if suffix == 0 {
+                return None;
+            }
+            (len.saturating_sub(suffix), len - 1)
+        }
         (a, "") => (a.parse().ok()?, len - 1),
         (a, b) => (a.parse().ok()?, b.parse::<u64>().ok()?.min(len - 1)),
     };
@@ -116,6 +127,9 @@ mod tests {
         assert_eq!(parse_range(&h("bytes=10-19"), 100), Some((10, 19)));
         assert_eq!(parse_range(&h("bytes=90-500"), 100), Some((90, 99)));
         assert_eq!(parse_range(&h("bytes=-10"), 100), Some((90, 99)));
+        assert_eq!(parse_range(&h("bytes=-500"), 100), Some((0, 99)));
+        assert_eq!(parse_range(&h("bytes=-0"), 100), None);
+        assert_eq!(parse_range(&h("bytes=0-"), 0), None);
         assert_eq!(parse_range(&h("bytes=100-"), 100), None);
         assert_eq!(parse_range(&h("items=0-1"), 100), None);
     }

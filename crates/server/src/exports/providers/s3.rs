@@ -6,9 +6,11 @@ use std::sync::RwLock;
 
 use chrono::Utc;
 use url::Url;
+use zeroize::Zeroizing;
 
 use super::sigv4::{self, Credentials, UNSIGNED_PAYLOAD};
 use super::{TargetConfig, client, failure, file_body, net_error};
+use crate::https::{CONTROL_TIMEOUT, UPLOAD_TIMEOUT};
 
 const UNREACHABLE: &str = "cannot reach the S3 endpoint";
 
@@ -17,9 +19,21 @@ pub struct S3 {
     bucket: String,
     prefix: String,
     access_key: String,
-    secret_key: String,
+    secret_key: Zeroizing<String>,
     /// Guessed from the endpoint; corrected if the server says otherwise.
     region: RwLock<String>,
+}
+
+fn valid_segment(part: &str) -> bool {
+    !part.is_empty() && part != "." && part != ".." && !part.contains('\\') && !part.chars().any(char::is_control)
+}
+
+fn valid_path(path: &str) -> bool {
+    path.split('/').filter(|p| !p.is_empty()).all(valid_segment)
+}
+
+fn valid_region(r: &str) -> bool {
+    (1..=64).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 impl S3 {
@@ -30,8 +44,12 @@ impl S3 {
         }
         let location = c.location.trim().trim_matches('/');
         let (bucket, prefix) = location.split_once('/').unwrap_or((location, ""));
-        if bucket.is_empty() {
-            return Err("enter the bucket (optionally bucket/prefix)".into());
+        if !valid_segment(bucket) {
+            return Err("enter a valid bucket name (optionally bucket/prefix)".into());
+        }
+        let prefix = prefix.trim_matches('/');
+        if !prefix.is_empty() && !valid_path(prefix) {
+            return Err("prefix must not contain '.' or '..' segments".into());
         }
         if c.username.trim().is_empty() || c.secret.is_empty() {
             return Err("enter the access key and secret key".into());
@@ -40,9 +58,9 @@ impl S3 {
             region: RwLock::new(region_of(endpoint.host_str().unwrap_or(""))),
             endpoint,
             bucket: bucket.to_string(),
-            prefix: prefix.trim_matches('/').to_string(),
+            prefix: prefix.to_string(),
             access_key: c.username.trim().to_string(),
-            secret_key: c.secret.to_string(),
+            secret_key: Zeroizing::new(c.secret.to_string()),
         })
     }
 
@@ -58,7 +76,7 @@ impl S3 {
             None => self.endpoint.host_str().unwrap_or("").to_string(),
         };
         let url = format!("{}://{host}{path}", self.endpoint.scheme());
-        let creds = Credentials { access_key: &self.access_key, secret_key: &self.secret_key, region: &region };
+        let creds = Credentials { access_key: &self.access_key, secret_key: self.secret_key.as_str(), region: &region };
         let mut req = client().request(method.clone(), url);
         for (k, v) in sigv4::sign(&creds, method.as_str(), &host, &path, "", payload_hash, Utc::now()) {
             req = req.header(k, v);
@@ -75,9 +93,9 @@ impl S3 {
         }
         let header = resp.headers().get("x-amz-bucket-region").and_then(|v| v.to_str().ok()).map(String::from);
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = super::read_error_body(resp).await;
         let current = self.region.read().expect("region lock").clone();
-        match header.or_else(|| expected_region(&body)).filter(|r| *r != current) {
+        match header.or_else(|| expected_region(&body)).filter(|r| valid_region(r) && *r != current) {
             Some(region) => {
                 tracing::info!(from = %current, to = %region, "S3 region corrected by the server");
                 *self.region.write().expect("region lock") = region;
@@ -92,11 +110,11 @@ impl S3 {
         let key = self.key(".watchgrid-test");
         let body = b"watchgrid".to_vec();
         let hash = sigv4::sha256_hex(&body);
-        let put = self.send(|| self.request(reqwest::Method::PUT, &key, &hash).body(body.clone()), "write test failed").await?;
+        let put = self.send(|| self.request(reqwest::Method::PUT, &key, &hash).timeout(CONTROL_TIMEOUT).body(body.clone()), "write test failed").await?;
         if !put.status().is_success() {
             return Err(failure("write test failed", put).await);
         }
-        let del = self.request(reqwest::Method::DELETE, &key, &sigv4::sha256_hex(b"")).send().await.map_err(|e| net_error("delete test failed", e))?;
+        let del = self.request(reqwest::Method::DELETE, &key, &sigv4::sha256_hex(b"")).timeout(CONTROL_TIMEOUT).send().await.map_err(|e| net_error("delete test failed", e))?;
         if !del.status().is_success() {
             return Err(failure("the test file was written but can't be deleted", del).await);
         }
@@ -104,15 +122,19 @@ impl S3 {
     }
 
     pub async fn upload(&self, file: &Path, name: &str, progress: impl Fn(u64) + Send + Sync + 'static) -> Result<String, String> {
+        if name.trim_matches('/').is_empty() || !valid_path(name) {
+            return Err("upload key contains invalid path segments".into());
+        }
         let key = self.key(name);
         // Settle the region with a cheap request first: the body is a
         // stream and can't be resent.
         let probe_key = self.key(".watchgrid-region");
         let empty = sigv4::sha256_hex(b"");
-        let _ = self.send(|| self.request(reqwest::Method::HEAD, &probe_key, &empty), "region check failed").await;
+        let _ = self.send(|| self.request(reqwest::Method::HEAD, &probe_key, &empty).timeout(CONTROL_TIMEOUT), "region check failed").await;
         let (size, body) = file_body(file, progress).await?;
         let resp = self
             .request(reqwest::Method::PUT, &key, UNSIGNED_PAYLOAD)
+            .timeout(UPLOAD_TIMEOUT)
             .header(reqwest::header::CONTENT_LENGTH, size)
             .header(reqwest::header::CONTENT_TYPE, "video/mp4")
             .body(body)
@@ -206,5 +228,10 @@ mod tests {
         assert_eq!(expected_region(err).as_deref(), Some("eu-west-2"));
         assert!(S3::new(&cfg("ftp://x", "b")).is_err());
         assert!(S3::new(&cfg("https://x", "")).is_err());
+        assert!(S3::new(&cfg("https://x", "../escape")).is_err());
+        assert!(S3::new(&cfg("https://x", "bucket/../other")).is_err());
+        assert!(S3::new(&cfg("https://x", "bucket/./other")).is_err());
+        assert!(valid_region("eu-central-1"));
+        assert!(!valid_region("eu-west-1\r\nX-Evil: 1"));
     }
 }

@@ -312,21 +312,29 @@ async fn serve(logs: system::logs::LogBuffer) -> Result<(), String> {
     state.exports.start().await;
     exports_auto_upload(&state);
     let recorder = state.recorder.clone();
+    let auto_record = state.auto_record.clone();
+    let motion = state.motion.clone();
     let onvif = state.onvif.clone();
+    let ws_sessions = state.ws_sessions.clone();
     let app = http::router(state, &config.ui_dir);
 
     let listener = tokio::net::TcpListener::bind(config.bind).await.map_err(|e| format!("cannot listen on {}: {e}", config.bind))?;
     tracing::info!("Watchgrid listening on http://{}", config.bind);
-    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+    let served = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             tracing::info!("shutting down");
-            // Never leave half-written recordings behind on a clean stop,
-            // nor event subscriptions holding the cameras' few slots.
-            tokio::join!(recorder.shutdown(), onvif.shutdown());
+            // Stop controllers and WebSockets first so nothing can start a
+            // new recording while HTTP drains and active clips finalize.
+            auto_record.stop_all();
+            motion.stop_all();
+            ws_sessions.revoke_all();
         })
-        .await
-        .map_err(|e| e.to_string())
+        .await;
+    // HTTP has stopped accepting/handling requests and all auto-recorders
+    // are stopped: now finalize active recordings and release ONVIF/RTSP slots.
+    tokio::join!(recorder.shutdown(), onvif.shutdown(), rtsp::session::await_teardowns());
+    served.map_err(|e| e.to_string())
 }
 
 /// Auto-upload finished clips to destinations whose rule asks for it.

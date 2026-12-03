@@ -69,7 +69,8 @@ impl Notifier {
             BusEvent::CameraOffline { camera_id, .. }
             | BusEvent::CameraOnline { camera_id, .. }
             | BusEvent::DetectionStarted { camera_id, .. }
-            | BusEvent::RecordingStopped { camera_id, .. } => camera_id.clone(),
+            | BusEvent::RecordingStopped { camera_id, .. }
+            | BusEvent::SecurityAlert { camera_id, .. } => camera_id.clone(),
             _ => return,
         };
         let Ok(settings) = crate::settings::load_app(&self.db, self.bind).await else { return };

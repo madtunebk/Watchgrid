@@ -62,6 +62,9 @@ pub struct ConnectionTest {
     pub password: Option<String>,
     /// Set when testing an existing camera from its edit form.
     pub camera_id: Option<String>,
+    /// The form's main stream URL: its port is the one tested (554 without).
+    #[serde(default)]
+    pub main_stream_url: Option<String>,
 }
 
 /// Body of `POST /cameras/test-stream`.

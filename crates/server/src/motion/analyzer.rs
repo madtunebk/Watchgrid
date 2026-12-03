@@ -64,7 +64,8 @@ pub fn mask(zones: &[MotionZone]) -> Vec<bool> {
 /// Mean brightness of each grid cell (every other pixel and row is enough).
 pub fn cells(y: &[u8], width: usize, height: usize, stride: usize) -> Vec<f32> {
     let mut out = vec![0.0; GRID_W * GRID_H];
-    if width < GRID_W || height < GRID_H {
+    let need = height.saturating_sub(1).saturating_mul(stride).saturating_add(width);
+    if width < GRID_W || height < GRID_H || stride < width || y.len() < need {
         return out;
     }
     for gy in 0..GRID_H {

@@ -11,9 +11,12 @@
 //! The browser sends nothing; closing the socket leaves the feed.
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use axum::Extension;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
 use axum::response::Response;
 use serde::Deserialize;
 use serde_json::json;
@@ -21,9 +24,12 @@ use tokio::sync::broadcast::error::RecvError;
 
 use super::fragmenter::Fragmenter;
 use super::{FeedState, StreamKind, TrackInfo, fmp4};
+use crate::auth::{self, CurrentUser, WsGuard, WsKind};
 use crate::cameras;
 use crate::error::ApiResult;
 use crate::state::AppState;
+
+const SESSION_RECHECK: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize)]
 pub struct LiveQuery {
@@ -34,26 +40,49 @@ pub struct LiveQuery {
     audio: Option<String>,
 }
 
-pub async fn upgrade(ws: WebSocketUpgrade, State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<LiveQuery>) -> ApiResult<Response> {
+pub async fn upgrade(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(me): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    Query(q): Query<LiveQuery>,
+) -> ApiResult<Response> {
+    auth::check_ws_origin(&headers)?;
     cameras::get_camera(&state, &id).await?; // 404 for unknown cameras
+    let guard = state.ws_sessions.register(me.user_id, me.session_id, WsKind::Live)?;
     let kind = match q.stream.as_deref() {
         Some("sub") => StreamKind::Sub,
         _ => StreamKind::Main,
     };
     let wants_audio = q.audio.as_deref() == Some("1");
-    Ok(ws.on_upgrade(move |socket| serve(socket, state, id, kind, wants_audio)))
+    Ok(ws.on_upgrade(move |socket| serve(socket, state, id, kind, wants_audio, guard)))
 }
 
-async fn serve(mut socket: WebSocket, state: AppState, id: String, kind: StreamKind, wants_audio: bool) {
+async fn serve(mut socket: WebSocket, state: AppState, id: String, kind: StreamKind, wants_audio: bool, mut guard: WsGuard) {
     let mut sub = state.media.subscribe(&id, kind);
     let mut fragmenter = Fragmenter::default();
     let mut current: Option<Arc<TrackInfo>> = None;
     sub.state.mark_changed();
     // Audio is sent while the current init segment has an audio track.
     let with_audio = |c: &Option<Arc<TrackInfo>>| wants_audio && c.as_ref().is_some_and(|i| i.audio.is_some());
+    let mut recheck = tokio::time::interval(SESSION_RECHECK);
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    recheck.tick().await;
 
     loop {
         let sent = tokio::select! {
+            () = guard.revoked() => {
+                let _ = socket.send(Message::Close(None)).await;
+                return;
+            }
+            _ = recheck.tick() => {
+                if matches!(auth::session_is_active(&state.db, guard.session_id()).await, Ok(false)) {
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
+                }
+                Ok(())
+            }
             changed = sub.state.changed() => {
                 if changed.is_err() {
                     return; // feed gone
@@ -107,9 +136,15 @@ async fn on_state(socket: &mut WebSocket, feed: FeedState, current: &mut Option<
             }
             let audio = info.audio.as_ref().filter(|_| wants_audio);
             let codec = if audio.is_some() { format!("{},opus", info.codec) } else { info.codec.clone() };
+            let Ok(init) = fmp4::init_segment(&info.track, audio) else {
+                *current = None;
+                fragmenter.resync();
+                let reason = format!("cannot package stream ({})", info.codec);
+                return socket.send(Message::Text(json!({ "type": "status", "state": "offline", "reason": reason }).to_string().into())).await;
+            };
             let msg = json!({ "type": "init", "codec": codec, "width": info.track.width, "height": info.track.height, "audio": audio.is_some() });
             socket.send(Message::Text(msg.to_string().into())).await?;
-            socket.send(Message::Binary(fmp4::init_segment(&info.track, audio).into())).await?;
+            socket.send(Message::Binary(init.into())).await?;
             // New parameters take effect at the next keyframe.
             fragmenter.resync();
             *current = Some(info);

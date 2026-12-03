@@ -12,7 +12,7 @@ use crate::motion::{self, Detectors};
 use crate::onvif::{WatchDeps, Watchers};
 use crate::recorder::{self, AutoRecorders, Recorder};
 use crate::recordings::RecordingFiles;
-use crate::auth::LoginLimiter;
+use crate::auth::{LoginLimiter, WsRegistry};
 use crate::storage::Sweeper;
 use crate::system::Sampler;
 use crate::system::logs::LogBuffer;
@@ -49,6 +49,7 @@ pub struct AppState {
     /// Address the server listens on (settings defaults).
     pub bind: std::net::SocketAddr,
     pub login_limiter: Arc<LoginLimiter>,
+    pub ws_sessions: Arc<WsRegistry>,
 }
 
 impl AppState {
@@ -84,7 +85,9 @@ impl AppState {
             #[cfg(not(test))]
             unreachable!("only tests build inert state")
         };
-        let recorder = Arc::new(Recorder::new(recorder::Deps { db: deps.db.clone(), hub: media.clone(), files: files.clone(), bus: deps.bus.clone(), live: Arc::default() }));
+        let live_clips = Arc::new(recorder::live::LiveClips::default());
+        let retention = Arc::new(Sweeper::new(deps.db.clone(), files.clone(), deps.bus.clone(), live_clips.clone()));
+        let recorder = Arc::new(Recorder::new(recorder::Deps { db: deps.db.clone(), hub: media.clone(), files: files.clone(), bus: deps.bus.clone(), live: live_clips, retention: retention.clone() }));
         let auto_record = if live {
             AutoRecorders::new(deps.db.clone(), media.clone(), deps.bus.clone(), recorder.clone(), onvif.detections())
         } else {
@@ -95,7 +98,6 @@ impl AppState {
             #[cfg(not(test))]
             unreachable!("only tests build inert state")
         };
-        let retention = Arc::new(Sweeper::new(deps.db.clone(), files.clone(), deps.bus.clone()));
         let exports = Arc::new(Exports::new(deps.db.clone(), deps.credentials.clone(), files.clone()));
         Self {
             db: deps.db,
@@ -113,6 +115,7 @@ impl AppState {
             logs: LogBuffer::default(),
             bind: "127.0.0.1:8090".parse().expect("valid default address"),
             login_limiter: Arc::default(),
+            ws_sessions: Arc::default(),
             recorder,
             auto_record: Arc::new(auto_record),
             exports,

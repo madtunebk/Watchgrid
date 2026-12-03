@@ -16,7 +16,8 @@ pub use sweeper::Sweeper;
 /// (free bytes, "almost full" threshold) of the recordings volume: the
 /// retention policy's minimum free space, and never less than 5 %.
 pub async fn low_space(db: &sqlx::PgPool, path: &std::path::Path) -> Option<(u64, u64)> {
-    let d = disk::space(path).ok()?;
+    let p = path.to_path_buf();
+    let d = tokio::task::spawn_blocking(move || disk::space(&p)).await.ok()?.ok()?;
     let min_free = retention::load(db).await.ok().and_then(|p| p.min_free).unwrap_or(0);
     Some((d.free, min_free.max(d.total / 20)))
 }

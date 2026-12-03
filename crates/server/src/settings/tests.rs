@@ -24,11 +24,11 @@ async fn defaults_then_round_trip(db: PgPool) {
 #[sqlx::test(migrations = "./migrations")]
 async fn invalid_settings_are_refused(db: PgPool) {
     let base = app::defaults(bind());
-    let cases: Vec<Box<dyn Fn(&mut watchgrid_model::Settings)>> = vec![
-        Box::new(|s| s.general.nvr_name = " ".into()),
-        Box::new(|s| s.general.timezone = "Mars/Olympus_Mons".into()),
-        Box::new(|s| s.advanced.reconnect_seconds = 0),
-        Box::new(|s| s.notifications.webhook_url = Some("ftp://x".into())),
+    let cases: &[fn(&mut watchgrid_model::Settings)] = &[
+        |s| s.general.nvr_name = " ".into(),
+        |s| s.general.timezone = "Mars/Olympus_Mons".into(),
+        |s| s.advanced.reconnect_seconds = 0,
+        |s| s.notifications.webhook_url = Some("ftp://x".into()),
     ];
     for (i, change) in cases.iter().enumerate() {
         let mut s = base.clone();

@@ -143,8 +143,9 @@ pub async fn protected_bytes(db: &PgPool) -> sqlx::Result<u64> {
 
 /// Unprotected recordings, oldest first.
 pub async fn retention_candidates(db: &PgPool) -> sqlx::Result<Vec<Candidate>> {
+    type RetentionRow = (String, i64, DateTime<Utc>, Option<i32>, Option<String>);
     // The camera's own limit lives in its recording settings (JSON).
-    let rows: Vec<(String, i64, DateTime<Utc>, Option<i32>, Option<String>)> = sqlx::query_as(&format!(
+    let rows: Vec<RetentionRow> = sqlx::query_as(&format!(
         "SELECT r.id, r.file_size, r.end_time, (c.recording->>'retentionDays')::int, r.root
          FROM recordings r LEFT JOIN cameras c ON c.id = r.camera_id
          WHERE NOT {EFFECTIVELY_PROTECTED} AND NOT {EXPORT_PENDING} ORDER BY r.start_time, r.id"
@@ -164,8 +165,17 @@ pub async fn retention_candidates(db: &PgPool) -> sqlx::Result<Vec<Candidate>> {
         .collect())
 }
 
-pub async fn set_protected(db: &PgPool, id: &str, protected: bool) -> sqlx::Result<()> {
-    sqlx::query("UPDATE recordings SET protected = $2 WHERE id = $1").bind(id).bind(protected).execute(db).await.map(|_| ())
+pub async fn set_protected(db: impl sqlx::PgExecutor<'_>, id: &str, protected: bool) -> sqlx::Result<bool> {
+    let r = sqlx::query("UPDATE recordings SET protected = $2 WHERE id = $1").bind(id).bind(protected).execute(db).await?;
+    Ok(r.rows_affected() > 0)
+}
+
+pub async fn set_protected_many(db: impl sqlx::PgExecutor<'_>, ids: &[String], protected: bool) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar("UPDATE recordings SET protected = $2 WHERE id = ANY($1) RETURNING id")
+        .bind(ids)
+        .bind(protected)
+        .fetch_all(db)
+        .await
 }
 
 /// Saved recordings with their size, protection and all their events.

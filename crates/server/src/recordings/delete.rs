@@ -58,7 +58,17 @@ impl From<sqlx::Error> for DeleteError {
 }
 
 /// Delete a finished recording and its file. `Ok(false)`: it was already gone.
+///
+/// The filesystem pre-check runs before the transaction and `remove_file`
+/// runs after `commit()`, so slow NAS disk I/O never holds Postgres locks
+/// and a failed DB commit can never leave a DB row pointing to a deleted file.
 pub async fn delete_recording(db: &PgPool, files: &RecordingFiles, id: &str) -> Result<bool, DeleteError> {
+    // Cheap preflight off the DB transaction: refuse read-only mounts or
+    // wrong file types before deleting any database rows.
+    let Some((pre_root, pre_rel)) = super::repo::path(db, id).await? else { return Ok(false) };
+    let pre_path = files.resolve(pre_root.as_deref(), &pre_rel).ok_or_else(|| DeleteError::Failed("unsafe recording path".into()))?;
+    check_removable(pre_path).await?;
+
     let mut tx = db.begin().await?;
     lock_clip(&mut tx, id).await?;
     let row: Option<(Option<String>, String, bool)> =
@@ -79,11 +89,26 @@ pub async fn delete_recording(db: &PgPool, files: &RecordingFiles, id: &str) -> 
     // Events stay in the history, without video.
     sqlx::query("UPDATE events SET recording_id = NULL WHERE recording_id = $1").bind(id).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM recordings WHERE id = $1").bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+
     match tokio::fs::remove_file(&path).await {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(DeleteError::Failed(format!("{}: {e}", path.display()))),
+        Err(e) => tracing::warn!(recording = %id, path = %path.display(), "recording removed from DB but file unlink failed: {e}"),
     }
-    tx.commit().await?;
     Ok(true)
+}
+
+async fn check_removable(path: std::path::PathBuf) -> Result<(), DeleteError> {
+    tokio::task::spawn_blocking(move || match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(DeleteError::Failed(format!("{}: {e}", path.display()))),
+        Ok(m) if m.is_dir() => Err(DeleteError::Failed(format!("{}: is a directory", path.display()))),
+        Ok(_) => match path.parent() {
+            Some(dir) if !crate::storage::disk::writable(dir) => Err(DeleteError::Failed(format!("{}: directory is not writable", path.display()))),
+            _ => Ok(()),
+        },
+    })
+    .await
+    .map_err(|e| DeleteError::Failed(e.to_string()))?
 }

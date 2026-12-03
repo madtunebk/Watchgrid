@@ -67,8 +67,8 @@ fn parse_cpu(stat: &str) -> Option<(u64, u64)> {
     let line = stat.lines().find(|l| l.starts_with("cpu "))?;
     let v: Vec<u64> = line.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
     let total: u64 = v.iter().take(8).sum();
-    let idle = v.get(3)? + v.get(4).unwrap_or(&0); // idle + iowait
-    Some((total - idle, total))
+    let idle = v.get(3)?.saturating_add(*v.get(4).unwrap_or(&0)); // idle + iowait
+    Some((total.saturating_sub(idle), total))
 }
 
 fn cpu_percent(before: (u64, u64), now: (u64, u64)) -> f32 {
@@ -83,7 +83,7 @@ fn read_process_ticks() -> u64 {
 
 fn parse_process_ticks(stat: &str) -> Option<u64> {
     // Fields after the parenthesised command name; utime/stime are 14 and 15.
-    let rest = &stat[stat.rfind(')')? + 2..];
+    let rest = stat.get(stat.rfind(')')? + 2..)?;
     let f: Vec<&str> = rest.split_whitespace().collect();
     Some(f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?)
 }
@@ -112,7 +112,7 @@ fn read_memory() -> Option<(u64, u64)> {
 fn parse_memory(info: &str) -> Option<(u64, u64)> {
     let kb = |key: &str| info.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse::<u64>().ok();
     let (total, available) = (kb("MemTotal:")?, kb("MemAvailable:")?);
-    Some(((total - available) * 1024, total * 1024))
+    Some((total.saturating_sub(available).saturating_mul(1024), total.saturating_mul(1024)))
 }
 
 /// Total (rx, tx) bytes through the machine's network hardware. Virtual
@@ -155,6 +155,7 @@ mod tests {
         assert_eq!(parse_cpu("cpu  100 0 100 700 100 0 0 0 0 0\ncpu0 1 2 3 4\n"), Some((200, 1000)));
         assert_eq!(cpu_percent((200, 1000), (300, 1200)), 50.0);
         assert_eq!(parse_memory("MemTotal:  1000 kB\nMemFree: 1 kB\nMemAvailable:  250 kB\n"), Some((750 * 1024, 1000 * 1024)));
+        assert_eq!(parse_memory("MemTotal:  1000 kB\nMemAvailable:  1200 kB\n"), Some((0, 1000 * 1024)));
         let dev = "Inter-| Receive\n face |bytes\n    lo: 999 1 0 0 0 0 0 0 999 1 0 0 0 0 0 0\n  eth0: 100 1 0 0 0 0 0 0 40 1 0 0 0 0 0 0\n  wg0: 5 1 0 0 0 0 0 0 6 1 0 0 0 0 0 0\n";
         assert_eq!(parse_net(dev, &[]), (105, 46), "no hardware visible: all but lo");
         assert_eq!(parse_net(dev, &["eth0".to_string()]), (100, 40), "the tunnel carries the same packets again");

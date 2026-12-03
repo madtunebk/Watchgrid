@@ -50,8 +50,16 @@ enum Report {
 }
 
 /// Show how Watchgrid's own detection is doing (`None`: not running).
+/// Skips updates when `cancelled` is set so an old task being torn down
+/// cannot overwrite a replacement task's status.
 fn status(deps: &Deps, id: &str, state: Option<(DetectorState, Option<String>)>) {
     deps.live.update(id, |l| l.software_motion = state.map(|(state, detail)| SoftwareMotionStatus { state, detail }));
+}
+
+fn status_if_live(deps: &Deps, id: &str, cancelled: &AtomicBool, state: Option<(DetectorState, Option<String>)>) {
+    if !cancelled.load(Ordering::Acquire) {
+        status(deps, id, state);
+    }
 }
 
 #[derive(Clone)]
@@ -69,6 +77,8 @@ struct Running {
     task: JoinHandle<()>,
     /// A detection is in progress (closed if the task is replaced).
     active: Arc<AtomicBool>,
+    /// Set to `true` before aborting so teardown never clobbers a new task.
+    cancelled: Arc<AtomicBool>,
 }
 
 pub struct Detectors {
@@ -92,8 +102,9 @@ impl Detectors {
     /// from the settings whether there is anything to do.
     pub fn apply(&self, id: &str, exists: bool) {
         if let Some(old) = self.tasks.lock().expect("detectors lock").remove(id) {
+            old.cancelled.store(true, Ordering::Release);
             old.task.abort();
-            if old.active.load(Ordering::Relaxed) {
+            if old.active.swap(false, Ordering::AcqRel) {
                 end(&self.deps, id);
             }
             self.deps.live.update(id, |l| l.motion_fallback = false);
@@ -101,8 +112,18 @@ impl Detectors {
         }
         if exists && self.enabled {
             let active = Arc::new(AtomicBool::new(false));
-            let task = tokio::spawn(run(self.deps.clone(), id.to_string(), active.clone()));
-            self.tasks.lock().expect("detectors lock").insert(id.to_string(), Running { task, active });
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let task = tokio::spawn(run(self.deps.clone(), id.to_string(), active.clone(), cancelled.clone()));
+            self.tasks.lock().expect("detectors lock").insert(id.to_string(), Running { task, active, cancelled });
+        }
+    }
+
+    /// Abort every software motion detector task (used on shutdown).
+    pub fn stop_all(&self) {
+        let tasks = std::mem::take(&mut *self.tasks.lock().expect("detectors lock"));
+        for (_, running) in tasks {
+            running.cancelled.store(true, Ordering::Release);
+            running.task.abort();
         }
     }
 }
@@ -133,8 +154,11 @@ async fn settings(db: &PgPool, id: &str) -> Result<Option<(Settings, Mode)>, Str
     }))
 }
 
-async fn run(deps: Deps, id: String, active: Arc<AtomicBool>) {
+async fn run(deps: Deps, id: String, active: Arc<AtomicBool>, cancelled: Arc<AtomicBool>) {
     let (cfg, mode) = loop {
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
         match settings(&deps.db, &id).await {
             Ok(Some(found)) => break found,
             Ok(None) => return, // gone, disabled, or no motion to detect here
@@ -148,32 +172,44 @@ async fn run(deps: Deps, id: String, active: Arc<AtomicBool>) {
         Mode::Always => {
             tracing::info!(camera = %id, "software motion detection started");
             loop {
-                follow(&deps, &id, &cfg, &active).await;
-                if active.swap(false, Ordering::Relaxed) {
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                follow(&deps, &id, &cfg, &active, &cancelled).await;
+                if !cancelled.load(Ordering::Acquire) && active.swap(false, Ordering::AcqRel) {
                     end(&deps, &id);
                 }
                 tokio::time::sleep(RETRY).await;
             }
         }
-        Mode::StandIn => stand_in(&deps, &id, &cfg, &active).await,
+        Mode::StandIn => stand_in(&deps, &id, &cfg, &active, &cancelled).await,
     }
 }
 
 /// For a camera whose motion should come from ONVIF: detect in software
 /// while its events don't work, stop once they have worked for a while.
-async fn stand_in(deps: &Deps, id: &str, cfg: &Settings, active: &AtomicBool) {
+async fn stand_in(deps: &Deps, id: &str, cfg: &Settings, active: &AtomicBool, cancelled: &AtomicBool) {
     loop {
         while !deps.links.failing(id) {
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
             tokio::time::sleep(CHECK).await;
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return;
         }
         tracing::warn!(camera = %id, "ONVIF motion events are not working: software motion detection stands in");
         deps.live.update(id, |l| l.motion_fallback = true);
         loop {
             let recovered = tokio::select! {
-                () = follow(deps, id, cfg, active) => false,
+                () = follow(deps, id, cfg, active, cancelled) => false,
                 () = until_working(deps, id) => true,
             };
-            if active.swap(false, Ordering::Relaxed) {
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            if active.swap(false, Ordering::AcqRel) {
                 end(deps, id);
             }
             if recovered {
@@ -181,9 +217,11 @@ async fn stand_in(deps: &Deps, id: &str, cfg: &Settings, active: &AtomicBool) {
             }
             tokio::time::sleep(RETRY).await;
         }
-        deps.live.update(id, |l| l.motion_fallback = false);
-        status(deps, id, None);
-        tracing::info!(camera = %id, "ONVIF motion events work again: software motion detection stopped");
+        if !cancelled.load(Ordering::Acquire) {
+            deps.live.update(id, |l| l.motion_fallback = false);
+            status_if_live(deps, id, cancelled, None);
+            tracing::info!(camera = %id, "ONVIF motion events work again: software motion detection stopped");
+        }
     }
 }
 
@@ -202,25 +240,27 @@ enum Work {
 }
 
 /// Feed the substream to a decoding thread until the feed ends.
-async fn follow(deps: &Deps, id: &str, cfg: &Settings, active: &AtomicBool) {
+async fn follow(deps: &Deps, id: &str, cfg: &Settings, active: &AtomicBool, cancelled: &AtomicBool) {
     // The hub serves the main stream when a camera has no substream.
     let mut sub = deps.hub.subscribe(id, StreamKind::Sub);
     // The feed may already be streaming: look at its current state first.
     sub.state.mark_changed();
     let (work, queue) = sync_channel::<Work>(QUEUE);
     let (report, mut transitions) = unbounded_channel::<Report>();
-    status(deps, id, Some((DetectorState::Starting, None)));
+    status_if_live(deps, id, cancelled, Some((DetectorState::Starting, None)));
     let mut working = false;
+    let working_reported = Arc::new(AtomicBool::new(false));
     let mut no_video_reported = false;
-    let (sensitivity, zones, camera) = (cfg.sensitivity, cfg.zones.clone(), id.to_string());
+    let (sensitivity, zones, camera, worker_reported) = (cfg.sensitivity, cfg.zones.clone(), id.to_string(), working_reported.clone());
     let thread = std::thread::Builder::new()
         .name(format!("motion-{id}"))
-        .spawn(move || decode_loop(&camera, queue, Analyzer::new(sensitivity, &zones), report));
+        .spawn(move || decode_loop(&camera, queue, Analyzer::new(sensitivity, &zones), report, worker_reported));
     if let Err(e) = thread {
         tracing::error!(camera = %id, "cannot start motion detection: {e}");
         return;
     }
     let mut avcc: Option<Vec<u8>> = None;
+    let mut pending_track: Option<Vec<u8>> = None;
     let mut unsupported_logged = false;
     // After a drop the decoder can only resume at a keyframe.
     let mut need_keyframe = true;
@@ -228,20 +268,34 @@ async fn follow(deps: &Deps, id: &str, cfg: &Settings, active: &AtomicBool) {
     let mut forget = false;
     let mut watchdog = tokio::time::interval(Duration::from_secs(1));
     loop {
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
         tokio::select! {
             _ = watchdog.tick() => {
                 if last_frame.elapsed() >= NO_VIDEO && !no_video_reported {
                     no_video_reported = true;
                     working = false;
-                    status(deps, id, Some((DetectorState::Failing, Some(format!("no video from the substream for {} s", NO_VIDEO.as_secs())))));
+                    working_reported.store(false, Ordering::Relaxed);
+                    status_if_live(deps, id, cancelled, Some((DetectorState::Failing, Some(format!("no video from the substream for {} s", NO_VIDEO.as_secs())))));
                 }
                 if active.load(Ordering::Relaxed) && last_frame.elapsed() >= STALL {
                     tracing::debug!(camera = %id, "no video for {} s: software motion ended", STALL.as_secs());
                     active.store(false, Ordering::Relaxed);
-                    end(deps, id);
+                    if !cancelled.load(Ordering::Acquire) {
+                        end(deps, id);
+                    }
                     forget = true;
                 }
-                // Never block here: retried each second until there is room.
+                // Never block Tokio workers: retry pending track/forget non-blockingly.
+                if let Some(cfg_bytes) = pending_track.take() {
+                    match work.try_send(Work::Track(cfg_bytes)) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(Work::Track(cfg_bytes))) => pending_track = Some(cfg_bytes),
+                        Err(TrySendError::Full(_)) => {}
+                        Err(TrySendError::Disconnected(_)) => return,
+                    }
+                }
                 if forget {
                     match work.try_send(Work::Forget) {
                         Ok(()) => forget = false,
@@ -260,16 +314,21 @@ async fn follow(deps: &Deps, id: &str, cfg: &Settings, active: &AtomicBool) {
                         tracing::warn!(camera = %id, codec = %info.codec, "software motion detection needs H.264; this stream is not");
                         unsupported_logged = true;
                         working = false;
-                        status(deps, id, Some((DetectorState::Failing, Some(format!("the stream is {}; software detection needs H.264", info.codec_label())))));
+                        working_reported.store(false, Ordering::Relaxed);
+                        status_if_live(deps, id, cancelled, Some((DetectorState::Failing, Some(format!("the stream is {}; software detection needs H.264", info.codec_label())))));
                     }
                     avcc = None;
+                    pending_track = None;
                     continue;
                 }
                 if avcc.as_deref() != Some(&info.track.decoder_config) {
                     avcc = Some(info.track.decoder_config.clone());
                     need_keyframe = true;
-                    if work.send(Work::Track(info.track.decoder_config.clone())).is_err() {
-                        return;
+                    match work.try_send(Work::Track(info.track.decoder_config.clone())) {
+                        Ok(()) => pending_track = None,
+                        Err(TrySendError::Full(Work::Track(cfg_bytes))) => pending_track = Some(cfg_bytes),
+                        Err(TrySendError::Full(_)) => {}
+                        Err(TrySendError::Disconnected(_)) => return,
                     }
                 }
             }
@@ -277,6 +336,18 @@ async fn follow(deps: &Deps, id: &str, cfg: &Settings, active: &AtomicBool) {
                 Ok(frame) => {
                     last_frame = Instant::now();
                     no_video_reported = false;
+                    if let Some(cfg_bytes) = pending_track.take() {
+                        match work.try_send(Work::Track(cfg_bytes)) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(Work::Track(cfg_bytes))) => {
+                                pending_track = Some(cfg_bytes);
+                                need_keyframe = true;
+                                continue;
+                            }
+                            Err(TrySendError::Full(_)) => continue,
+                            Err(TrySendError::Disconnected(_)) => return,
+                        }
+                    }
                     if avcc.is_none() || (need_keyframe && !frame.keyframe) {
                         continue;
                     }
@@ -294,22 +365,26 @@ async fn follow(deps: &Deps, id: &str, cfg: &Settings, active: &AtomicBool) {
                 Some(Report::Picture) => {
                     if !working {
                         working = true;
-                        status(deps, id, Some((DetectorState::Working, None)));
+                        status_if_live(deps, id, cancelled, Some((DetectorState::Working, None)));
                     }
                 }
                 Some(Report::Failing(why)) => {
                     working = false;
-                    status(deps, id, Some((DetectorState::Failing, Some(why))));
+                    status_if_live(deps, id, cancelled, Some((DetectorState::Failing, Some(why))));
                 }
                 Some(Report::Motion(Transition::Started)) => {
-                    tracing::debug!(camera = %id, "software motion started");
-                    active.store(true, Ordering::Relaxed);
-                    deps.detections.start(id, EventType::Motion, super::Source::Software, TOPIC, Utc::now());
+                    if !cancelled.load(Ordering::Acquire) {
+                        tracing::debug!(camera = %id, "software motion started");
+                        active.store(true, Ordering::Relaxed);
+                        deps.detections.start(id, EventType::Motion, super::Source::Software, TOPIC, Utc::now());
+                    }
                 }
                 Some(Report::Motion(Transition::Ended)) => {
-                    tracing::debug!(camera = %id, "software motion ended");
-                    active.store(false, Ordering::Relaxed);
-                    end(deps, id);
+                    if !cancelled.load(Ordering::Acquire) {
+                        tracing::debug!(camera = %id, "software motion ended");
+                        active.store(false, Ordering::Relaxed);
+                        end(deps, id);
+                    }
                 }
                 None => return, // the thread gave up
             },
@@ -322,7 +397,7 @@ fn end(deps: &Deps, id: &str) {
 }
 
 /// Decode frames and analyse pictures until the sender goes away.
-fn decode_loop(id: &str, queue: Receiver<Work>, mut analyzer: Analyzer, report: UnboundedSender<Report>) {
+fn decode_loop(id: &str, queue: Receiver<Work>, mut analyzer: Analyzer, report: UnboundedSender<Report>, working_reported: Arc<AtomicBool>) {
     lower_priority();
     let mut decoder: Option<H264> = None;
     let mut last_analysed: Option<i64> = None;
@@ -333,6 +408,7 @@ fn decode_loop(id: &str, queue: Receiver<Work>, mut analyzer: Analyzer, report: 
     while let Ok(work) = queue.recv() {
         let frame = match work {
             Work::Track(avcc) => {
+                working_reported.store(false, Ordering::Relaxed);
                 decoder = match H264::new(&avcc) {
                     Ok(d) => Some(d),
                     Err(e) => {
@@ -369,17 +445,18 @@ fn decode_loop(id: &str, queue: Receiver<Work>, mut analyzer: Analyzer, report: 
                 }
                 last_analysed = Some(frame.pts);
                 pictures += 1;
-                if report.send(Report::Picture).is_err() {
+                // Only notify once per working transition (no 5x/s channel spam).
+                if !working_reported.swap(true, Ordering::Relaxed) && report.send(Report::Picture).is_err() {
                     return;
                 }
                 if pictures.is_multiple_of(STATS_EVERY) {
                     let (peak, trigger) = analyzer.take_peak();
                     tracing::debug!(camera = %id, "motion: {pictures} pictures analysed, largest change {:.2}% (triggers at {:.2}%)", peak * 100.0, trigger * 100.0);
                 }
-                if let Some(t) = analyzer.push(&grid, frame.pts as f64 / 90_000.0) {
-                    if report.send(Report::Motion(t)).is_err() {
-                        return;
-                    }
+                if let Some(t) = analyzer.push(&grid, frame.pts as f64 / 90_000.0)
+                    && report.send(Report::Motion(t)).is_err()
+                {
+                    return;
                 }
             }
             Ok(None) => {}
@@ -389,8 +466,11 @@ fn decode_loop(id: &str, queue: Receiver<Work>, mut analyzer: Analyzer, report: 
                     tracing::debug!(camera = %id, "motion detection: cannot decode a frame: {e}");
                 }
                 let why = if b_frames { B_FRAMES.to_string() } else { format!("frames can't be decoded ({e})") };
-                if errors == DECODE_FAILURES && report.send(Report::Failing(why)).is_err() {
-                    return;
+                if errors == DECODE_FAILURES {
+                    working_reported.store(false, Ordering::Relaxed);
+                    if report.send(Report::Failing(why)).is_err() {
+                        return;
+                    }
                 }
             }
         }

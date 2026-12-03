@@ -2,7 +2,7 @@
 //! Settings → Advanced) → PLAY.
 //! Shared by the probe and the camera supervisor.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use retina::client::{
@@ -12,6 +12,20 @@ use retina::client::{
 use retina::codec::ParametersRef;
 
 use crate::media::audio::Source as AudioSource;
+
+/// Maximum time allowed for DESCRIBE + SETUP + PLAY before failing.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn session_group() -> Arc<SessionGroup> {
+    static GROUP: OnceLock<Arc<SessionGroup>> = OnceLock::new();
+    GROUP.get_or_init(|| Arc::new(SessionGroup::default())).clone()
+}
+
+/// Wait briefly for in-flight RTSP TEARDOWN requests on shutdown so cameras
+/// with tight session limits release slots promptly.
+pub async fn await_teardowns() {
+    let _ = tokio::time::timeout(Duration::from_secs(3), session_group().await_teardown()).await;
+}
 
 /// Static facts about an opened stream.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -48,12 +62,18 @@ fn transport() -> Transport {
 
 /// Open the camera's stream; with `audio`, also its G.711 audio.
 pub async fn open(url: &str, username: &str, password: Option<&str>, audio: bool) -> Result<Opened, String> {
+    tokio::time::timeout(OPEN_TIMEOUT, open_inner(url, username, password, audio))
+        .await
+        .map_err(|_| format!("camera did not start streaming within {} s", OPEN_TIMEOUT.as_secs()))?
+}
+
+async fn open_inner(url: &str, username: &str, password: Option<&str>, audio: bool) -> Result<Opened, String> {
     let url = url::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
     let creds = password.map(|p| Credentials { username: username.to_string(), password: p.to_string() });
     let options = SessionOptions::default()
         .creds(creds)
         .user_agent("Watchgrid".to_string())
-        .session_group(Arc::new(SessionGroup::default()));
+        .session_group(session_group());
 
     let started = Instant::now();
     let mut session = Session::describe(url, options).await.map_err(|e| format!("DESCRIBE failed: {e}"))?;

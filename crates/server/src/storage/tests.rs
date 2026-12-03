@@ -68,7 +68,7 @@ mod sweep {
         let kept = add(&db, &files, "protected", 30).await;
         let fresh = add(&db, &files, "fresh", 1).await;
         sqlx::query("UPDATE recordings SET protected = TRUE WHERE id = 'protected'").execute(&db).await.unwrap();
-        let sweeper = Sweeper::new(db.clone(), files, Bus::new());
+        let sweeper = Sweeper::new(db.clone(), files, Bus::new(), Arc::default());
 
         // No policy: nothing happens.
         assert_eq!(sweeper.pass().await.unwrap(), 0);
@@ -88,7 +88,7 @@ mod sweep {
         add(&db, &files, "old-1", 30).await;
         add(&db, &files, "old-2", 20).await;
         add(&db, &files, "fresh", 1).await;
-        let sweeper = Sweeper::new(db.clone(), files, Bus::new());
+        let sweeper = Sweeper::new(db.clone(), files, Bus::new(), Arc::default());
         let policy = RetentionPolicy { max_age_days: Some(7), max_usage: None, min_free: None, event_history_days: None };
 
         let preview = sweeper.doomed(&policy).await.unwrap();
@@ -109,7 +109,7 @@ mod sweep {
             .unwrap();
         let old = add(&db, &files, "old", 30).await;
         let fresh = add(&db, &files, "fresh", 1).await;
-        let sweeper = Sweeper::new(db.clone(), files, Bus::new());
+        let sweeper = Sweeper::new(db.clone(), files, Bus::new(), Arc::default());
         assert_eq!(sweeper.pass().await.unwrap(), 1);
         assert!(!old.exists() && fresh.exists());
         let _ = std::fs::remove_dir_all(dir);

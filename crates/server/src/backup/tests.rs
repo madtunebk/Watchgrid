@@ -81,7 +81,7 @@ async fn a_restore_that_fails_changes_nothing(db: PgPool) {
     // The same backup with one table broken and another key.
     let mut contents = super::archive::read(&good).unwrap();
     contents.tables.insert("events".into(), b"not\\tCOPY\\tdata at all\n".to_vec());
-    contents.key = vec![6u8; 32];
+    contents.key = vec![6u8; 32].into();
     let bad = dir.join("bad.wgbackup");
     super::archive::write(&bad, &contents).unwrap();
 
@@ -114,7 +114,7 @@ fn a_backup_with_a_short_key_is_refused_before_anything() {
         tables: vec![],
         sequences: Default::default(),
     };
-    super::archive::write(&file, &super::archive::Contents { manifest, key: vec![1, 2, 3], tables: Default::default() }).unwrap();
+    super::archive::write(&file, &super::archive::Contents { manifest, key: vec![1, 2, 3].into(), tables: Default::default() }).unwrap();
     let err = super::archive::read(&file).err().unwrap();
     assert!(err.contains("instead of 32"), "{err}");
     let _ = std::fs::remove_dir_all(dir);

@@ -48,8 +48,8 @@ fn non_empty(s: &Option<String>) -> Option<&str> {
     s.as_deref().filter(|s| !s.is_empty())
 }
 
-/// Move any `user:password@` out of the stream URLs into the camera's own
-/// username/password, so URLs are stored and returned without secrets.
+/// Move any `user:password@` out of the stream and ONVIF URLs into the
+/// camera's own username/password, so URLs are stored and returned without secrets.
 /// An explicitly entered password wins over one found in a URL.
 fn lift_url_credentials(input: &mut CameraInput) {
     let mut found = Vec::new();
@@ -73,6 +73,24 @@ fn lift_url_credentials(input: &mut CameraInput) {
             input.password = Some(p);
         }
     }
+    if let Some(o) = input.onvif.as_mut() {
+        let s = url_credentials::split(&o.url);
+        o.url = s.url;
+        if o.username.trim().is_empty()
+            && let Some(u) = s.username
+        {
+            o.username = u;
+        }
+        if non_empty(&o.password).is_none()
+            && let Some(p) = s.password
+        {
+            o.password = Some(p);
+        }
+    }
+}
+
+fn url_host(url: &str) -> Option<String> {
+    url::Url::parse(url.trim()).ok()?.host_str().map(str::to_ascii_lowercase)
 }
 
 /// What the camera list adds to each stored camera.
@@ -199,16 +217,37 @@ pub async fn update(state: &AppState, id: &str, mut input: CameraInput) -> ApiRe
     lift_url_credentials(&mut input);
     normalize(&mut input);
     validate::check(&input)?;
-    // An empty/absent password means "keep the stored one".
+    let existing = repo::get(&state.db, id).await?.ok_or_else(|| ApiError::not_found("Camera"))?.into_model();
+    // Never forward a saved secret to a different host (mirroring exports/routes.rs:103).
     let password = match non_empty(&input.password) {
         Some(p) => Secret::Set(seal(state, id, "password", p)?),
-        None => Secret::Keep,
+        None => {
+            let saved_hosts = [
+                url_host(&existing.main_stream.url),
+                existing.sub_stream.as_ref().and_then(|s| url_host(&s.url)),
+            ];
+            let allowed = |u: &str| url_host(u).is_some_and(|h| saved_hosts.iter().any(|s| s.as_deref() == Some(h.as_str())));
+            let host_changed = !allowed(&input.main_stream_url)
+                || input.sub_stream_url.as_deref().filter(|u| !u.trim().is_empty()).is_some_and(|u| !allowed(u));
+            if host_changed && repo::password_enc(&state.db, id).await?.flatten().is_some() {
+                return Err(ApiError::invalid("Enter the password again: a saved password is only sent to the camera it was saved for"));
+            }
+            Secret::Keep
+        }
     };
     let onvif_password = match &input.onvif {
         None => Secret::Clear,
         Some(o) => match non_empty(&o.password) {
             Some(p) => Secret::Set(seal(state, id, "onvif-password", p)?),
-            None => Secret::Keep,
+            None => {
+                let saved_onvif_host = existing.onvif.as_ref().and_then(|prev| url_host(&prev.url));
+                let new_onvif_host = url_host(&o.url);
+                let host_changed = saved_onvif_host.is_some() && saved_onvif_host != new_onvif_host;
+                if host_changed && repo::onvif_password_enc(&state.db, id).await?.flatten().is_some() {
+                    return Err(ApiError::invalid("Enter the ONVIF password again: a saved password is only sent to the server it was saved for"));
+                }
+                Secret::Keep
+            }
         },
     };
     let before = connection_key(state, id).await?;
@@ -228,20 +267,36 @@ pub async fn update(state: &AppState, id: &str, mut input: CameraInput) -> ApiRe
 }
 
 /// The settings arming changes on a camera; `None` when it's gone.
-pub async fn arm_settings(db: &PgPool, id: &str) -> sqlx::Result<Option<watchgrid_model::ArmSettings>> {
-    Ok(stored(db, id).await?.map(|c| watchgrid_model::ArmSettings { motion_enabled: c.motion.enabled, source: c.motion.source, mode: c.recording.mode }))
+pub async fn arm_settings(db: impl sqlx::PgExecutor<'_>, id: &str) -> sqlx::Result<Option<watchgrid_model::ArmSettings>> {
+    Ok(repo::get(db, id).await?.map(|r| {
+        let c = r.into_model();
+        watchgrid_model::ArmSettings { motion_enabled: c.motion.enabled, source: c.motion.source, mode: c.recording.mode }
+    }))
 }
 
-/// Change them, applied like an edit (detection and recording follow).
-pub async fn set_arm_settings(state: &AppState, id: &str, s: watchgrid_model::ArmSettings) -> ApiResult<()> {
-    let mut camera = stored(&state.db, id).await?.ok_or_else(|| ApiError::not_found("Camera"))?;
+/// Update arm settings inside a caller's transaction; returns `camera.enabled`
+/// so the caller can invoke [`notify_arm_changed`] after committing.
+pub async fn set_arm_settings_tx(tx: &mut sqlx::PgConnection, id: &str, s: watchgrid_model::ArmSettings) -> ApiResult<bool> {
+    let mut camera = repo::get(&mut *tx, id).await?.map(repo::CameraRow::into_model).ok_or_else(|| ApiError::not_found("Camera"))?;
     camera.motion.enabled = s.motion_enabled;
     camera.motion.source = s.source;
     camera.recording.mode = s.mode;
-    if !repo::set_detection(&state.db, id, &camera.motion, &camera.recording).await? {
+    if !repo::set_detection(&mut *tx, id, &camera.motion, &camera.recording).await? {
         return Err(ApiError::not_found("Camera"));
     }
-    changed(state, id, Some(camera.enabled), false);
+    Ok(camera.enabled)
+}
+
+pub fn notify_arm_changed(state: &AppState, id: &str, enabled: bool) {
+    changed(state, id, Some(enabled), false);
+}
+
+#[cfg(test)]
+pub async fn set_arm_settings(state: &AppState, id: &str, s: watchgrid_model::ArmSettings) -> ApiResult<()> {
+    let mut tx = state.db.begin().await?;
+    let enabled = set_arm_settings_tx(&mut tx, id, s).await?;
+    tx.commit().await?;
+    notify_arm_changed(state, id, enabled);
     Ok(())
 }
 
@@ -295,7 +350,7 @@ pub async fn connection_info(db: &PgPool, credentials: &CredentialStore, id: &st
         None => None,
         Some(bytes) => {
             let plain = credentials.open(&aad(id, "password"), &bytes).map_err(|e| e.to_string())?;
-            Some(String::from_utf8(plain).map_err(|e| e.to_string())?)
+            Some(std::str::from_utf8(&plain).map_err(|e| e.to_string())?.to_string())
         }
     };
     Ok(Some(ConnectionInfo {
@@ -315,7 +370,7 @@ pub async fn stored_onvif_login(state: &AppState, url: &str) -> ApiResult<Option
         None => None,
         Some(bytes) => {
             let plain = state.credentials.open(&aad(&id, "onvif-password"), &bytes).map_err(ApiError::internal)?;
-            Some(String::from_utf8(plain).map_err(ApiError::internal)?)
+            Some(std::str::from_utf8(&plain).map_err(ApiError::internal)?.to_string())
         }
     };
     Ok(Some((config.0.username, password)))
@@ -348,7 +403,10 @@ pub async fn onvif_watch(db: &PgPool, credentials: &CredentialStore, id: &str) -
     let motion = camera.motion.enabled && camera.motion.source == watchgrid_model::MotionSource::Onvif;
     let password = match repo::onvif_password_enc(db, id).await.map_err(|e| e.to_string())?.flatten() {
         None => None,
-        Some(bytes) => Some(String::from_utf8(credentials.open(&aad(id, "onvif-password"), &bytes).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?),
+        Some(bytes) => {
+            let plain = credentials.open(&aad(id, "onvif-password"), &bytes).map_err(|e| e.to_string())?;
+            Some(std::str::from_utf8(&plain).map_err(|e| e.to_string())?.to_string())
+        }
     };
     Ok(Some(OnvifWatch { active, motion, url: onvif.url, username: onvif.username, password }))
 }

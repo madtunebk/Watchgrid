@@ -24,8 +24,12 @@ use crate::motion::Detections;
 
 /// Pre-record is capped to bound memory (frames are kept in RAM).
 const MAX_PREROLL_SECS: u32 = watchgrid_model::MAX_PRE_RECORD_SECONDS;
-/// Reasons this controller starts, and therefore may stop.
+/// Reasons event-mode starts, and therefore may stop.
 const OWN: [RecordingReason; 2] = [RecordingReason::Motion, RecordingReason::Event];
+/// Reasons timed-mode (continuous/scheduled) starts.
+const TIMED: [RecordingReason; 2] = [RecordingReason::Continuous, RecordingReason::Scheduled];
+/// Every automatic recording reason (everything except Manual/Api).
+const ALL_AUTO: [RecordingReason; 4] = [RecordingReason::Motion, RecordingReason::Event, RecordingReason::Continuous, RecordingReason::Scheduled];
 /// A clip that fails while the detection goes on is started again after
 /// 5 s, then 10 s, then 15 s; after that, only the next detection retries.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
@@ -57,7 +61,17 @@ impl AutoRecorders {
         if let Some(old) = self.tasks.lock().expect("auto lock").remove(id) {
             old.abort();
         }
-        if exists && self.enabled {
+        if !exists {
+            if self.enabled {
+                let recorder = self.recorder.clone();
+                let id = id.to_string();
+                tokio::spawn(async move {
+                    recorder.stop(&id).await;
+                });
+            }
+            return;
+        }
+        if self.enabled {
             let ctl = Controller {
                 db: self.db.clone(),
                 hub: self.hub.clone(),
@@ -67,6 +81,15 @@ impl AutoRecorders {
                 id: id.to_string(),
             };
             self.tasks.lock().expect("auto lock").insert(id.to_string(), tokio::spawn(ctl.run()));
+        }
+    }
+
+    /// Stop every controller task so no new automatic recordings can start
+    /// while the server is shutting down.
+    pub fn stop_all(&self) {
+        let tasks = std::mem::take(&mut *self.tasks.lock().expect("auto lock"));
+        for (_, task) in tasks {
+            task.abort();
         }
     }
 }
@@ -200,8 +223,12 @@ impl Controller {
     async fn run(self) {
         let camera = match crate::cameras::repo_get(&self.db, &self.id).await {
             Ok(Some(c)) if c.enabled => c,
+            Ok(Some(_)) => {
+                self.recorder.stop_if(&self.id, &ALL_AUTO).await;
+                return;
+            }
             _ => {
-                self.recorder.stop_if(&self.id, &OWN).await;
+                self.recorder.stop(&self.id).await;
                 return;
             }
         };
@@ -213,16 +240,28 @@ impl Controller {
                 MotionSource::Software => true,
                 MotionSource::Ai => false,
             };
-        // An event clip the previous controller left running (settings
-        // saved, disarmed…): if events no longer drive this camera, nothing
-        // would ever end it. Manual recordings are never touched.
+        // Stop any automatic recording left running from a previous mode
+        // (events, continuous, scheduled) when the new settings no longer
+        // drive it. Manual recordings are never touched.
         if camera.recording.mode != RecordingMode::Events || !detects {
             self.recorder.stop_if(&self.id, &OWN).await;
         }
         match camera.recording.mode {
-            RecordingMode::Events => {}
-            RecordingMode::Continuous | RecordingMode::Scheduled => return super::timed::run(&self, &camera).await,
-            RecordingMode::Disabled | RecordingMode::Manual => return,
+            RecordingMode::Events => {
+                self.recorder.stop_if(&self.id, &TIMED).await;
+            }
+            RecordingMode::Continuous => {
+                self.recorder.stop_if(&self.id, &[RecordingReason::Scheduled]).await;
+                return super::timed::run(&self, &camera).await;
+            }
+            RecordingMode::Scheduled => {
+                self.recorder.stop_if(&self.id, &[RecordingReason::Continuous]).await;
+                return super::timed::run(&self, &camera).await;
+            }
+            RecordingMode::Disabled | RecordingMode::Manual => {
+                self.recorder.stop_if(&self.id, &TIMED).await;
+                return;
+            }
         }
         if !detects {
             return;
@@ -421,12 +460,14 @@ mod tests {
 
     #[test]
     fn plan_uses_camera_settings_with_safe_bounds() {
-        let mut r = RecordingSettings::default();
-        r.pre_record_seconds = 120;
-        r.post_record_seconds = 5;
-        r.event_merge_seconds = 10;
-        r.max_clip_seconds = 1;
-        r.stream = StreamRole::Sub;
+        let mut r = RecordingSettings {
+            pre_record_seconds: 120,
+            post_record_seconds: 5,
+            event_merge_seconds: 10,
+            max_clip_seconds: 1,
+            stream: StreamRole::Sub,
+            ..Default::default()
+        };
         let p = Plan::from_settings(&r);
         assert_eq!(p.preroll_secs, MAX_PREROLL_SECS);
         assert_eq!(p.hold, Duration::from_secs(10), "merge window wins over a shorter post-record");

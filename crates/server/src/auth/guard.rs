@@ -1,7 +1,9 @@
 //! Request guard: every API call needs a valid session, except a few
 //! public endpoints; viewers may only read.
 
-use axum::extract::{Request, State};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{Method, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -21,12 +23,21 @@ pub struct CurrentUser {
     pub role: Role,
 }
 
+pub fn require_admin(me: &CurrentUser) -> crate::error::ApiResult<()> {
+    if me.role == Role::Admin { Ok(()) } else { Err(ApiError::forbidden("Only administrators can see this")) }
+}
+
 /// Paths (under `/api/v1`) reachable without a session.
 const PUBLIC: [&str; 4] = ["/health", "/auth/login", "/auth/logout", "/auth/session"];
 
-/// Writes a viewer may still do (their own sign-out and sessions).
+/// Writes a viewer may still do (their own sign-out, sessions, and
+/// per-user notification read/unread; destructive bulk deletes are still
+/// rejected as Admin-only inside `notifications::routes::bulk`).
 fn viewer_may_write(path: &str) -> bool {
-    path == "/auth/logout" || path.starts_with("/auth/sessions/")
+    path == "/auth/logout"
+        || path.starts_with("/auth/sessions/")
+        || path == "/notifications/read"
+        || path == "/notifications/bulk"
 }
 
 pub fn cookie_token(req: &Request) -> Option<String> {
@@ -59,13 +70,40 @@ pub async fn require_session(State(state): State<AppState>, mut req: Request, ne
     if writes && active.role != Role::Admin && !viewer_may_write(&path) {
         return ApiError::forbidden("Viewers can't change anything").into_response();
     }
-    // Sliding expiry, written at most once a minute.
+    // Sliding expiry, written at most once a minute, and reflected back to
+    // the browser cookie so its Max-Age doesn't lag behind the database.
+    let mut refreshed_cookie = None;
     if (chrono::Utc::now() - active.last_seen).num_seconds() >= 60 {
         let lifetime = session_lifetime(&state).await;
-        if let Err(e) = sessions::touch(&state.db, &active.session_id, lifetime).await {
-            tracing::warn!("cannot refresh session: {e}");
+        match sessions::touch(&state.db, &active.session_id, lifetime).await {
+            Ok(()) => {
+                let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |ConnectInfo(a)| a.ip());
+                let https = super::client_ip::via_https(peer, req.headers());
+                refreshed_cookie = Some(super::routes::session_cookie(&token, lifetime.num_seconds(), https));
+            }
+            Err(e) => tracing::warn!("cannot refresh session: {e}"),
         }
     }
     req.extensions_mut().insert(CurrentUser { session_id: active.session_id, user_id: active.user_id, username: active.username, role: active.role });
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    if let Some(cookie) = refreshed_cookie {
+        resp.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewer_write_whitelist_covers_notification_read_state() {
+        assert!(viewer_may_write("/auth/logout"));
+        assert!(viewer_may_write("/auth/sessions/s-1"));
+        assert!(viewer_may_write("/notifications/read"));
+        assert!(viewer_may_write("/notifications/bulk"));
+        assert!(!viewer_may_write("/notifications/test"));
+        assert!(!viewer_may_write("/cameras"));
+        assert!(!viewer_may_write("/settings"));
+    }
 }

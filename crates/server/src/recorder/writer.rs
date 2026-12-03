@@ -153,7 +153,7 @@ impl Mp4Writer {
         self.file.write_all(data).await?;
         let offset = self.position;
         if let Some((_, table)) = self.lock().audio.as_mut() {
-            table.push(offset, data.len() as u32, u32::from(PACKET_DURATION), true);
+            table.push(offset, data.len() as u32, PACKET_DURATION, true);
         }
         self.position += data.len() as u64;
         Ok(())
@@ -183,34 +183,83 @@ impl Mp4Writer {
     /// Write the index and flush everything to disk. The file is playable
     /// afterwards, with the index in front of the data (see [`mp4`]); if
     /// that rewrite fails, the index goes at the end instead.
-    pub async fn finish(mut self, track: &VideoTrack) -> io::Result<Finished> {
+    pub async fn finish(self, track: &VideoTrack) -> io::Result<Finished> {
+        self.finish_inner(track, true).await
+    }
+
+    /// Finalize in place with `moov` at the end, without creating a second
+    /// copy of the clip (used on `StorageFull` so footage is preserved).
+    pub async fn finish_in_place(self, track: &VideoTrack) -> io::Result<Finished> {
+        self.finish_inner(track, false).await
+    }
+
+    async fn finish_inner(mut self, track: &VideoTrack, allow_faststart: bool) -> io::Result<Finished> {
         if let Some(prev) = self.pending.take() {
-            self.write(prev, self.clock.last()).await?;
+            if allow_faststart {
+                self.write(prev, self.clock.last()).await?;
+            } else if let Err(e) = self.write(prev, self.clock.last()).await {
+                tracing::warn!(path = %self.path.display(), "skipping trailing frame while finalizing in place: {e}");
+            }
         }
-        self.file.flush().await?;
+        let flushed_all = match self.file.flush().await {
+            Ok(()) => true,
+            Err(e) if !allow_faststart && e.kind() == io::ErrorKind::StorageFull => {
+                tracing::warn!(path = %self.path.display(), "disk full flushing buffer; finalizing already-written frames in place");
+                false
+            }
+            Err(e) => return Err(e),
+        };
         let mut file = self.file.into_inner();
-        let data_len = self.position - self.start.data_start;
+        let on_disk = if flushed_all { self.position } else { file.seek(SeekFrom::End(0)).await? };
+        let data_len = on_disk.saturating_sub(self.start.data_start);
         file.seek(SeekFrom::Start(self.start.mdat_size_at)).await?;
         file.write_all(&mp4::mdat_size(data_len).to_be_bytes()).await?;
         file.flush().await?;
         let (moov_at_end, moov_in_front, duration, samples, audio_samples) = {
             let index = self.index.lock().expect("recording index lock");
-            let at_end = mp4::moov(track, &index.video, index.audio.as_ref().map(|(t, table)| (t, table)));
-            let by = at_end.len() as u64;
-            let audio = index.audio.as_ref().map(|(t, table)| (t, table.shifted(by)));
-            let in_front = mp4::moov(track, &index.video.shifted(by), audio.as_ref().map(|(t, table)| (*t, table)));
-            debug_assert_eq!(in_front.len(), at_end.len(), "co64 offsets keep the index size");
-            (at_end, in_front, index.video.duration(), index.video.len(), index.audio.as_ref().map_or(0, |(_, t)| t.len()))
-        };
-        let size = self.position + moov_at_end.len() as u64;
-        match faststart(&self.path, self.start.mdat_at(), self.position, &moov_in_front).await {
-            Ok(()) => drop(file),
-            Err(e) => {
-                tracing::warn!(path = %self.path.display(), "cannot put the index first, appending it: {e}");
-                file.seek(SeekFrom::End(0)).await?;
-                file.write_all(&moov_at_end).await?;
-                file.sync_all().await?;
+            let video = if flushed_all { None } else { Some(index.video.within(on_disk)) };
+            let vref = video.as_ref().unwrap_or(&index.video);
+            if vref.len() == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "no complete frames on disk"));
             }
+            let audio_trimmed = if flushed_all {
+                None
+            } else {
+                index.audio.as_ref().map(|(t, table)| (*t, table.within(on_disk)))
+            };
+            let audio_ref = if flushed_all {
+                index.audio.as_ref().map(|(t, table)| (t, table))
+            } else {
+                audio_trimmed.as_ref().map(|(t, table)| (t, table))
+            };
+            let at_end = mp4::moov(track, vref, audio_ref).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let in_front = if allow_faststart {
+                let by = at_end.len() as u64;
+                let audio_shifted = audio_ref.map(|(t, table)| (*t, table.shifted(by)));
+                let front = mp4::moov(track, &vref.shifted(by), audio_shifted.as_ref().map(|(t, table)| (t, table)))
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                debug_assert_eq!(front.len(), at_end.len(), "co64 offsets keep the index size");
+                Some(front)
+            } else {
+                None
+            };
+            (at_end, in_front, vref.duration(), vref.len(), audio_ref.map_or(0, |(_, t)| t.len()))
+        };
+        let size = on_disk + moov_at_end.len() as u64;
+        if let Some(moov_in_front) = moov_in_front {
+            match faststart(&self.path, self.start.mdat_at(), on_disk, &moov_in_front).await {
+                Ok(()) => drop(file),
+                Err(e) => {
+                    tracing::warn!(path = %self.path.display(), "cannot put the index first, appending it: {e}");
+                    file.seek(SeekFrom::Start(on_disk)).await?;
+                    file.write_all(&moov_at_end).await?;
+                    file.sync_all().await?;
+                }
+            }
+        } else {
+            file.seek(SeekFrom::Start(on_disk)).await?;
+            file.write_all(&moov_at_end).await?;
+            file.sync_all().await?;
         }
         Ok(Finished { path: self.path, size, duration, samples, audio_samples })
     }
@@ -324,6 +373,22 @@ mod tests {
         let done = w.finish(&video).await.unwrap();
         assert_eq!(done.audio_samples, 0);
         assert_eq!(std::fs::read(&path).unwrap().windows(4).filter(|w| *w == b"trak").count(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn finish_in_place_writes_playable_mp4_without_faststart_copy() {
+        let path = std::env::temp_dir().join(format!("wg-inplace-{}.mp4", std::process::id()));
+        let mut w = Mp4Writer::create(path.clone(), None).await.unwrap();
+        w.push(frame(0, true)).await.unwrap();
+        w.push(frame(3600, false)).await.unwrap();
+        let video = VideoTrack { codec: crate::media::VideoCodec::H264, width: 640, height: 360, decoder_config: vec![1, 0x64, 0, 0x1e, 0xff, 0xe0, 0] };
+        let done = w.finish_in_place(&video).await.unwrap();
+        assert_eq!(done.samples, 2);
+        let bytes = std::fs::read(&path).unwrap();
+        let names: Vec<String> = crate::media::boxes::test_util::top_level(&bytes).into_iter().map(|b| b.0).collect();
+        assert_eq!(names, ["ftyp", "mdat", "moov"]);
+        assert!(!path.with_extension("faststart").exists());
         let _ = std::fs::remove_file(path);
     }
 

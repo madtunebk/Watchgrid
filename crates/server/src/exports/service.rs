@@ -71,6 +71,19 @@ impl Exports {
     /// Start the workers and put back jobs interrupted by a restart.
     pub async fn start(self: &Arc<Self>) {
         let Some(rx) = self.receiver.lock().await.take() else { return };
+        // Requeue interrupted jobs *before* spawning workers or the retry
+        // ticker so no job can be picked up twice on startup.
+        match repo::requeue_unfinished(&self.db).await {
+            Ok(ids) => {
+                if !ids.is_empty() {
+                    tracing::info!("resuming {} export job(s)", ids.len());
+                }
+                for id in ids {
+                    let _ = self.queue.send(id);
+                }
+            }
+            Err(e) => tracing::warn!("cannot resume export jobs: {e}"),
+        }
         let rx = Arc::new(Mutex::new(rx));
         for _ in 0..WORKERS {
             let (me, rx) = (self.clone(), rx.clone());
@@ -85,6 +98,8 @@ impl Exports {
         let me = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(30));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await; // skip immediate t=0 tick
             loop {
                 tick.tick().await;
                 match repo::skip_stale(&me.db, MAX_WAIT, SKIPPED).await {
@@ -98,26 +113,18 @@ impl Exports {
                 }
             }
         });
-        match repo::requeue_unfinished(&self.db).await {
-            Ok(ids) => {
-                if !ids.is_empty() {
-                    tracing::info!("resuming {} export job(s)", ids.len());
-                }
-                for id in ids {
-                    let _ = self.queue.send(id);
-                }
-            }
-            Err(e) => tracing::warn!("cannot resume export jobs: {e}"),
-        }
     }
 
     /// Decrypted provider for a stored destination.
     pub fn provider(&self, t: &StoredTarget) -> Result<Provider, String> {
         let secret = match &t.secret_enc {
-            Some(enc) => String::from_utf8(self.credentials.open(&secret_aad(&t.id), enc).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?,
-            None => String::new(),
+            Some(enc) => {
+                let plain = self.credentials.open(&secret_aad(&t.id), enc).map_err(|e| e.to_string())?;
+                zeroize::Zeroizing::new(std::str::from_utf8(&plain).map_err(|e| e.to_string())?.to_string())
+            }
+            None => zeroize::Zeroizing::new(String::new()),
         };
-        Provider::new(&TargetConfig { kind: t.kind, endpoint: &t.endpoint, location: &t.location, username: &t.username, secret: &secret })
+        Provider::new(&TargetConfig { kind: t.kind, endpoint: &t.endpoint, location: &t.location, username: &t.username, secret: secret.as_str() })
     }
 
     /// Queue the upload of an event's clip (reuses a pending or finished job).
@@ -223,17 +230,33 @@ impl Exports {
     }
 
     /// Stop an upload: a queued one (or one waiting for a retry) is marked
-    /// cancelled, a running one is stopped. Finished ones are left alone.
+    /// cancelled, a running one is marked cancelled and signalled to stop.
+    /// Finished ones are left alone.
     pub async fn cancel(&self, id: &str) -> ApiResult<ExportJob> {
         if !repo::cancel_queued(&self.db, id).await? {
             let signal = self.running.lock().expect("running uploads lock").get(id).cloned();
-            match signal {
-                Some(stop) => stop.notify_one(),
-                None => return Err(ApiError::conflict("This upload has already finished")),
+            let marked = repo::cancel_uploading(&self.db, id).await?;
+            if let Some(stop) = signal {
+                stop.notify_one();
+            } else if !marked {
+                return Err(ApiError::conflict("This upload has already finished"));
             }
         }
         tracing::info!(job = %id, "export cancelled");
         repo::job_by_id(&self.db, id).await?.ok_or_else(|| ApiError::not_found("Export"))
+    }
+
+    /// Cancel any queued or running uploads for a destination being deleted.
+    pub async fn cancel_target(&self, target_id: &str) {
+        if let Ok(ids) = repo::cancel_target_jobs(&self.db, target_id).await {
+            let stops: Vec<Arc<tokio::sync::Notify>> = {
+                let running = self.running.lock().expect("running uploads lock");
+                ids.iter().filter_map(|id| running.get(id).cloned()).collect()
+            };
+            for stop in stops {
+                stop.notify_one();
+            }
+        }
     }
 
     async fn run_job(&self, id: &str) {

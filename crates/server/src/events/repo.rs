@@ -296,7 +296,7 @@ pub async fn of_recording(db: &PgPool, recording_id: &str) -> sqlx::Result<Vec<E
     Ok(rows.into_iter().map(Row::into_model).collect())
 }
 
-pub async fn get(db: &PgPool, id: &str) -> sqlx::Result<Option<Event>> {
+pub async fn get(db: impl sqlx::PgExecutor<'_>, id: &str) -> sqlx::Result<Option<Event>> {
     let row: Option<Row> = sqlx::query_as(&format!("SELECT {COLUMNS} FROM events WHERE id = $1")).bind(id).fetch_optional(db).await?;
     Ok(row.map(Row::into_model))
 }
@@ -322,8 +322,22 @@ pub async fn set_protected(db: impl sqlx::PgExecutor<'_>, id: &str, protected: b
     sqlx::query("UPDATE events SET protected = $2 WHERE id = $1").bind(id).bind(protected).execute(db).await.map(|_| ())
 }
 
-pub async fn delete(db: &PgPool, id: &str) -> sqlx::Result<()> {
-    sqlx::query("DELETE FROM events WHERE id = $1 AND NOT protected").bind(id).execute(db).await.map(|_| ())
+pub async fn set_protected_many(db: impl sqlx::PgExecutor<'_>, ids: &[String], protected: bool) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar("UPDATE events SET protected = $2 WHERE id = ANY($1) RETURNING id")
+        .bind(ids)
+        .bind(protected)
+        .fetch_all(db)
+        .await
+}
+
+/// Atomically delete one event only if it is neither protected nor an
+/// in-progress event with a recording. Returns `true` when deleted.
+pub async fn delete(db: &PgPool, id: &str) -> sqlx::Result<bool> {
+    let r = sqlx::query("DELETE FROM events WHERE id = $1 AND NOT protected AND NOT (end_time IS NULL AND recording_id IS NOT NULL)")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(r.rows_affected() > 0)
 }
 
 /// The selected events, as a bulk action plans them.

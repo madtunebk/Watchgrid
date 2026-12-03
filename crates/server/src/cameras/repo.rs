@@ -99,7 +99,7 @@ pub async fn list(db: &PgPool) -> sqlx::Result<Vec<CameraRow>> {
     sqlx::query_as(&format!("SELECT {COLUMNS} FROM cameras ORDER BY created_at, id")).fetch_all(db).await
 }
 
-pub async fn get(db: &PgPool, id: &str) -> sqlx::Result<Option<CameraRow>> {
+pub async fn get(db: impl sqlx::PgExecutor<'_>, id: &str) -> sqlx::Result<Option<CameraRow>> {
     sqlx::query_as(&format!("SELECT {COLUMNS} FROM cameras WHERE id = $1")).bind(id).fetch_optional(db).await
 }
 
@@ -175,7 +175,7 @@ pub async fn update(db: &PgPool, id: &str, i: &CameraInput, password: Secret, on
 }
 
 /// Motion and recording settings only (arming and disarming).
-pub async fn set_detection(db: &PgPool, id: &str, motion: &MotionSettings, recording: &RecordingSettings) -> sqlx::Result<bool> {
+pub async fn set_detection(db: impl sqlx::PgExecutor<'_>, id: &str, motion: &MotionSettings, recording: &RecordingSettings) -> sqlx::Result<bool> {
     let done = sqlx::query("UPDATE cameras SET motion = $2, recording = $3, updated_at = now() WHERE id = $1").bind(id).bind(Json(motion)).bind(Json(recording)).execute(db).await?;
     Ok(done.rows_affected() == 1)
 }

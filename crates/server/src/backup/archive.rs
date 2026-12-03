@@ -14,6 +14,7 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 pub const FORMAT: u32 = 1;
 pub const EXTENSION: &str = "wgbackup";
@@ -36,7 +37,7 @@ pub struct Manifest {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Contents {
     pub manifest: Manifest,
-    pub key: Vec<u8>,
+    pub key: Zeroizing<Vec<u8>>,
     /// Table → COPY data.
     pub tables: BTreeMap<String, Vec<u8>>,
 }
@@ -96,6 +97,9 @@ fn append<W: Write>(tar: &mut tar::Builder<W>, name: &str, data: &[u8]) -> std::
 /// Most uncompressed data a backup may hold (a guard against a damaged or
 /// hostile file filling memory).
 const MAX_TOTAL: u64 = 8 << 30;
+/// Maximum number of archive entries (a Watchgrid backup holds manifest,
+/// master.key, and ~20 tables).
+const MAX_ENTRIES: usize = 256;
 
 pub fn read(path: &Path) -> Result<Contents, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
@@ -105,20 +109,29 @@ pub fn read(path: &Path) -> Result<Contents, String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut total = 0u64;
     for entry in archive.entries().map_err(|e| bad(e.to_string()))? {
-        let mut entry = entry.map_err(|e| bad(e.to_string()))?;
+        if seen.len() >= MAX_ENTRIES {
+            return Err(bad("contains too many archive entries".into()));
+        }
+        let entry = entry.map_err(|e| bad(e.to_string()))?;
         let name = entry.path().map_err(|e| bad(e.to_string()))?.to_string_lossy().into_owned();
         if !seen.insert(name.clone()) {
             return Err(bad(format!("`{name}` appears twice")));
         }
-        total += entry.size();
+        let declared = entry.size();
+        let next_total = total.checked_add(declared).ok_or_else(|| bad("larger than any Watchgrid backup can be".into()))?;
+        if next_total > MAX_TOTAL {
+            return Err(bad("larger than any Watchgrid backup can be".into()));
+        }
+        let remaining = MAX_TOTAL - total;
+        let mut data = Vec::new();
+        entry.take(remaining.saturating_add(1)).read_to_end(&mut data).map_err(|e| bad(e.to_string()))?;
+        total = total.checked_add(data.len() as u64).ok_or_else(|| bad("larger than any Watchgrid backup can be".into()))?;
         if total > MAX_TOTAL {
             return Err(bad("larger than any Watchgrid backup can be".into()));
         }
-        let mut data = Vec::new();
-        entry.read_to_end(&mut data).map_err(|e| bad(e.to_string()))?;
         match name.as_str() {
             "manifest.json" => manifest = Some(serde_json::from_slice::<Manifest>(&data).map_err(|e| bad(format!("manifest: {e}")))?),
-            "master.key" => key = Some(data),
+            "master.key" => key = Some(Zeroizing::new(data)),
             _ => {
                 if let Some(table) = name.strip_prefix("tables/").and_then(|n| n.strip_suffix(".copy")) {
                     tables.insert(table.to_string(), data);
@@ -158,7 +171,7 @@ mod tests {
                 tables: vec!["cameras".into(), "events".into()],
                 sequences: BTreeMap::from([("events_seq".to_string(), 42)]),
             },
-            key: vec![7; 32],
+            key: Zeroizing::new(vec![7; 32]),
             tables: BTreeMap::from([("cameras".to_string(), b"cam-a\tA\n".to_vec()), ("events".to_string(), Vec::new())]),
         };
         write(&path, &c).unwrap();

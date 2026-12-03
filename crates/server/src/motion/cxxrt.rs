@@ -8,7 +8,8 @@ use std::alloc::{Layout, alloc, dealloc};
 const HEADER: usize = 16;
 
 unsafe fn allocate(size: usize) -> *mut u8 {
-    let Ok(layout) = Layout::from_size_align(size + HEADER, HEADER) else { std::process::abort() };
+    let Some(total) = size.checked_add(HEADER) else { std::process::abort() };
+    let Ok(layout) = Layout::from_size_align(total, HEADER) else { std::process::abort() };
     // SAFETY: the layout is non-zero sized (it includes the header).
     unsafe {
         let base = alloc(layout);

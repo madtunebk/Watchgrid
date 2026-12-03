@@ -12,14 +12,14 @@ const MAX_DESCRIPTION: usize = 500;
 const MAX_SECRET: usize = 256;
 
 /// A real URL with this scheme and a host (not just the right prefix).
-fn url_with(url: &str, schemes: &[&str]) -> bool {
+pub(super) fn url_with(url: &str, schemes: &[&str]) -> bool {
     url::Url::parse(url.trim()).is_ok_and(|u| schemes.contains(&u.scheme()) && u.host_str().is_some_and(|h| !h.is_empty()))
 }
 
 /// An IPv4 or IPv6 address, or a host name by the network rules (RFC 1123:
 /// labels of letters, digits and `-`, joined by dots). `192.168.1.999` is
 /// neither: a name's last label is never all digits.
-fn host_ok(host: &str) -> bool {
+pub(super) fn host_ok(host: &str) -> bool {
     if host.parse::<std::net::IpAddr>().is_ok() {
         return true;
     }
@@ -29,7 +29,7 @@ fn host_ok(host: &str) -> bool {
 }
 
 /// A login field as typed: no length or control-character surprises.
-fn login_ok(s: &str) -> bool {
+pub(super) fn login_ok(s: &str) -> bool {
     s.chars().count() <= MAX_SECRET && !crate::text::has_control(s)
 }
 
@@ -55,7 +55,9 @@ pub fn check(i: &CameraInput) -> Result<(), ApiError> {
     if host.contains("://") {
         return invalid("Host must be a host name or IP address, without a scheme");
     }
-    if !host_ok(host) {
+    // A port after the host is accepted (Test connection uses it).
+    let with_port = host.rsplit_once(':').is_some_and(|(h, p)| host_ok(h.trim_matches(['[', ']'])) && p.parse::<u16>().is_ok_and(|p| p > 0));
+    if !host_ok(host) && !with_port {
         return invalid("Host must be an IP address or a host name, e.g. 192.168.1.20 or camera.local");
     }
     if !url_with(&i.main_stream_url, &["rtsp", "rtsps"]) {
@@ -130,10 +132,10 @@ mod tests {
             description: String::new(),
             location: String::new(),
             enabled: true,
-            host: "192.168.1.26".into(),
+            host: "192.168.1.100".into(),
             username: "admin".into(),
             password: None,
-            main_stream_url: "rtsp://192.168.1.26:554/stream1".into(),
+            main_stream_url: "rtsp://192.168.1.100:554/stream1".into(),
             sub_stream_url: None,
             onvif: None,
             recording: RecordingSettings::default(),
@@ -161,8 +163,11 @@ mod tests {
 
     #[test]
     fn host_is_not_a_url() {
-        assert!(rejects(|i| i.host = "rtsp://192.168.1.26".into()));
-        assert!(rejects(|i| i.host = "192.168.1.26 x".into()));
+        assert!(rejects(|i| i.host = "rtsp://192.168.1.100".into()));
+        assert!(rejects(|i| i.host = "192.168.1.100 x".into()));
+        assert!(rejects(|i| i.host = "192.168.1.100:99999".into()));
+        assert!(!rejects(|i| i.host = "192.168.1.100:8554".into()));
+        assert!(!rejects(|i| i.host = "[fe80::1]:8554".into()));
     }
 
     #[test]
@@ -202,7 +207,7 @@ mod tests {
 
     #[test]
     fn hosts_are_real_addresses_or_names() {
-        for good in ["192.168.1.26", "camera.local", "cam-1", "fe80::1", "::1"] {
+        for good in ["192.168.1.100", "camera.local", "cam-1", "fe80::1", "::1"] {
             assert!(host_ok(good), "{good}");
         }
         for bad in ["192.168.1.999", "cam<1>", "a b", "cam!", "-cam", "cam_1", ""] {
@@ -212,13 +217,13 @@ mod tests {
 
     #[test]
     fn urls_need_the_scheme_and_a_host() {
-        assert!(url_with("rtsp://192.168.1.26:554/Streaming/Channels/101?x=1&y=2", &["rtsp", "rtsps"]));
+        assert!(url_with("rtsp://192.168.1.100:554/Streaming/Channels/101?x=1&y=2", &["rtsp", "rtsps"]));
         assert!(!url_with("rtsp://", &["rtsp", "rtsps"]));
         assert!(!url_with("rtsp:stream1", &["rtsp", "rtsps"]));
-        assert!(!url_with("http://192.168.1.26/", &["rtsp", "rtsps"]));
+        assert!(!url_with("http://192.168.1.100/", &["rtsp", "rtsps"]));
         let onvif = |url: &str| Some(watchgrid_model::OnvifConfig { url: url.into(), username: "admin".into(), password: None });
-        assert!(rejects(|i| i.onvif = onvif("https://192.168.1.26/onvif/device_service")), "the ONVIF client speaks http only");
-        assert!(!rejects(|i| i.onvif = onvif("http://192.168.1.26:2020/onvif/device_service")));
+        assert!(rejects(|i| i.onvif = onvif("https://192.168.1.100/onvif/device_service")), "the ONVIF client speaks http only");
+        assert!(!rejects(|i| i.onvif = onvif("http://192.168.1.100:2020/onvif/device_service")));
     }
 
     #[test]

@@ -39,6 +39,10 @@ async fn post_within(url: &Url, content_type: &str, body: &str, authorization: O
     let host = url.host_str().ok_or("the ONVIF URL has no host")?;
     let port = url.port().unwrap_or(80);
     let path = request_uri(url);
+    let has_crlf = |s: &str| s.contains(['\r', '\n']);
+    if has_crlf(host) || has_crlf(&path) || has_crlf(content_type) || authorization.is_some_and(has_crlf) {
+        return Err("invalid control character in HTTP header".into());
+    }
     let authorization = authorization.map(|a| format!("Authorization: {a}\r\n")).unwrap_or_default();
     let request = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\n{authorization}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: Watchgrid\r\n\r\n{body}",
@@ -73,7 +77,7 @@ async fn post_within(url: &Url, content_type: &str, body: &str, authorization: O
     timeout(limit, exchange).await.map_err(|_| format!("{host}:{port} did not answer in {} s", limit.as_secs()))?
 }
 
-/// Has a full response (per Content-Length or the chunked terminator) arrived?
+/// Has a full response (per Content-Length or valid chunked framing) arrived?
 fn complete(raw: &[u8]) -> bool {
     let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
     let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
@@ -81,10 +85,32 @@ fn complete(raw: &[u8]) -> bool {
     if let Some(len) = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok()) {
         return body.len() >= len;
     }
-    if head.contains("transfer-encoding:") && head.contains("chunked") {
-        return body.ends_with(b"0\r\n\r\n");
+    if head.lines().any(|l| l.starts_with("transfer-encoding:") && l.contains("chunked")) {
+        return chunked_complete(body);
     }
     false
+}
+
+/// Walk RFC 9112 chunked framing (`<hex>[;ext]\r\n<bytes>\r\n...0[;ext]\r\n[trailers\r\n]\r\n`).
+fn chunked_complete(mut data: &[u8]) -> bool {
+    loop {
+        let Some(line_end) = data.windows(2).position(|w| w == b"\r\n") else { return false };
+        let Ok(size_hex) = std::str::from_utf8(&data[..line_end]) else { return false };
+        let Ok(size) = usize::from_str_radix(size_hex.split(';').next().unwrap_or("").trim(), 16) else { return false };
+        data = &data[line_end + 2..];
+        if size == 0 {
+            // Either immediate empty line (no trailers) or trailer lines ended by \r\n\r\n.
+            if data.starts_with(b"\r\n") {
+                return true;
+            }
+            return data.windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        let Some(after) = size.checked_add(2) else { return false };
+        if data.len() < after || &data[size..after] != b"\r\n" {
+            return false;
+        }
+        data = &data[after..];
+    }
 }
 
 fn parse_response(raw: &[u8]) -> Result<Reply, String> {
@@ -121,11 +147,15 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             return Ok(out);
         }
+        let after = size.checked_add(2).ok_or("chunk size overflow")?;
         if data.len() < size {
             return Err("truncated chunk".into());
         }
         out.extend_from_slice(&data[..size]);
-        data = data.get(size + 2..).unwrap_or(&[]);
+        if data.len() >= after && &data[size..after] != b"\r\n" {
+            return Err("malformed chunk terminator".into());
+        }
+        data = data.get(after..).unwrap_or(&[]);
     }
 }
 
@@ -138,6 +168,8 @@ mod tests {
         assert!(!complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel"));
         assert!(complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"));
         assert!(complete(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n"));
+        assert!(!complete(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\nhello0\r\n\r\n"), "0\\r\\n\\r\\n inside a chunk is not EOF");
+        assert!(complete(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0;ext=1\r\nX-Trailer: ok\r\n\r\n"));
         assert!(!complete(b"HTTP/1.1 200 OK\r\n"));
     }
 

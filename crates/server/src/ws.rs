@@ -2,16 +2,26 @@
 //! it refreshes the affected data. Only topics are sent, never data or
 //! secrets; the UI refetches through the normal (authorized) API.
 
+use std::time::Duration;
+
+use axum::Extension;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::http::HeaderMap;
 use axum::response::Response;
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::auth::{self, CurrentUser, WsGuard, WsKind};
 use crate::bus::BusEvent;
+use crate::error::ApiResult;
 use crate::state::AppState;
 
-pub async fn upgrade(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
-    ws.on_upgrade(move |socket| serve(socket, state))
+const SESSION_RECHECK: Duration = Duration::from_secs(30);
+
+pub async fn upgrade(ws: WebSocketUpgrade, State(state): State<AppState>, headers: HeaderMap, Extension(me): Extension<CurrentUser>) -> ApiResult<Response> {
+    auth::check_ws_origin(&headers)?;
+    let guard = state.ws_sessions.register(me.user_id, me.session_id, WsKind::Push)?;
+    Ok(ws.on_upgrade(move |socket| serve(socket, state, guard)))
 }
 
 /// UI query topics affected by an event.
@@ -32,10 +42,23 @@ fn topics(event: &BusEvent) -> &'static [&'static str] {
     }
 }
 
-async fn serve(mut socket: WebSocket, state: AppState) {
+async fn serve(mut socket: WebSocket, state: AppState, mut guard: WsGuard) {
     let mut events = state.bus.subscribe();
+    let mut recheck = tokio::time::interval(SESSION_RECHECK);
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    recheck.tick().await; // first tick is immediate; skip it
     loop {
         tokio::select! {
+            () = guard.revoked() => {
+                let _ = socket.send(Message::Close(None)).await;
+                return;
+            }
+            _ = recheck.tick() => {
+                if matches!(auth::session_is_active(&state.db, guard.session_id()).await, Ok(false)) {
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
+                }
+            }
             event = events.recv() => {
                 let names = match event {
                     Ok(e) => topics(&e),

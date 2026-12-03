@@ -2,12 +2,14 @@
 //! is both the preview and the work list, and each delete re-checks the
 //! protection under the clip's lock (via `delete_recording`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use watchgrid_model::{BulkSkip, BulkSkipReason, RecordingBulkAction, RecordingBulkSummary};
 
-use super::{DeleteError, delete_recording, repo};
+use super::{DeleteError, delete_recording, lock_clip, repo};
 use crate::state::AppState;
+
+const PROTECT_CHUNK: usize = 500;
 
 /// A saved recording as the plan needs it.
 #[derive(Debug, Clone)]
@@ -36,9 +38,10 @@ fn skip(id: &str, reason: BulkSkipReason) -> BulkSkip {
 /// a clip is still being written (those are not in `rows` yet). Pure.
 pub(super) fn decide(action: RecordingBulkAction, requested: &[String], rows: &[ClipState], recording: &dyn Fn(&str) -> bool) -> Plan {
     let mut plan = Plan::default();
-    let mut seen = HashSet::new();
+    let row_by_id: HashMap<&str, &ClipState> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
+    let mut seen = HashSet::with_capacity(requested.len());
     for id in requested.iter().filter(|id| seen.insert(id.as_str())) {
-        let Some(r) = rows.iter().find(|r| &r.id == id) else {
+        let Some(r) = row_by_id.get(id.as_str()).copied() else {
             plan.skipped.push(skip(id, if recording(id) { BulkSkipReason::Recording } else { BulkSkipReason::NotFound }));
             continue;
         };
@@ -94,11 +97,20 @@ pub(super) async fn apply(s: &AppState, action: RecordingBulkAction, ids: &[Stri
     match action {
         RecordingBulkAction::Protect | RecordingBulkAction::Unprotect => {
             let protect = action == RecordingBulkAction::Protect;
-            for (id, _, _) in &plan.recordings {
-                repo::set_protected(&s.db, id, protect).await?;
-                done.recordings += 1;
+            let mut ids: Vec<String> = plan.recordings.iter().map(|(id, _, _)| id.clone()).collect();
+            ids.sort();
+            for chunk in ids.chunks(PROTECT_CHUNK) {
+                let mut tx = s.db.begin().await?;
+                for id in chunk {
+                    lock_clip(&mut tx, id).await?;
+                }
+                let updated = repo::set_protected_many(&mut *tx, chunk, protect).await?;
+                tx.commit().await?;
+                done.recordings += updated.len() as u32;
                 if protect {
-                    s.exports.on_recording_protected(id, None).await;
+                    for id in &updated {
+                        s.exports.on_recording_protected(id, None).await;
+                    }
                 }
             }
         }

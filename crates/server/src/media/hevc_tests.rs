@@ -13,7 +13,7 @@ async fn hevc_survives_live_muxing_and_recording() {
     assert!(!info.is_h264(), "HEVC must not enter the software H.264 decoder");
     assert_eq!(info.codec_label(), "HEVC");
 
-    let mut live = fmp4::init_segment(&track, None);
+    let mut live = fmp4::init_segment(&track, None).unwrap();
     assert_eq!(top_level(&live).iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["ftyp", "moov"]);
     find(&live, b"hvc1");
     let hvcc = find(&live, b"hvcC");

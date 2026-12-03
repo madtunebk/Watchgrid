@@ -27,7 +27,8 @@ pub async fn run(hub: &Arc<MediaHub>, camera_id: &str, kind: StreamKind, seconds
         return Err(format!("cannot package codec {} as MP4", info.codec));
     }
     let mut file = tokio::fs::File::create(out).await.map_err(|e| e.to_string())?;
-    file.write_all(&fmp4::init_segment(&info.track, info.audio.as_ref())).await.map_err(|e| e.to_string())?;
+    let init = fmp4::init_segment(&info.track, info.audio.as_ref()).map_err(|e| e.to_string())?;
+    file.write_all(&init).await.map_err(|e| e.to_string())?;
     let with_audio = info.audio.is_some();
     let mut audio_packets = 0u32;
 

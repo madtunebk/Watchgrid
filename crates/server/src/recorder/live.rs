@@ -73,7 +73,7 @@ impl LiveClip {
         }
         let audio = index.audio.as_ref().map(|(track, table)| (track, table.within(index.flushed)));
         let data_end = index.flushed;
-        let moov = mp4::moov(&self.video, &video, audio.as_ref().map(|(t, table)| (*t, table)));
+        let moov = mp4::moov(&self.video, &video, audio.as_ref().map(|(t, table)| (*t, table))).ok()?;
         Some(Snapshot { path: self.path.clone(), mdat_size_at: self.mdat_size_at, mdat_size: mp4::mdat_size(data_end - self.data_start), data_end, moov })
     }
 }

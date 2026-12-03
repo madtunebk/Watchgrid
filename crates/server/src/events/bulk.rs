@@ -2,13 +2,16 @@
 //! the confirmation) and the work list; applying re-checks everything under
 //! the clip locks, so what changed since the preview is skipped, not forced.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use sqlx::PgPool;
 use watchgrid_model::{BulkSkip, BulkSkipReason, EventBulkAction, EventBulkSummary};
 
 use crate::recordings::{self, DeleteError};
 use crate::state::AppState;
+
+/// Max events updated in a single transaction so advisory locks stay bounded.
+const PROTECT_CHUNK: usize = 500;
 
 /// An event as the plan needs it.
 #[derive(Debug, Clone)]
@@ -58,9 +61,10 @@ fn skip(id: &str, reason: BulkSkipReason) -> BulkSkip {
 /// clip is still being written. Pure: no I/O.
 pub(super) fn decide(action: EventBulkAction, requested: &[String], events: &[EventRow], clips: &[ClipRow], recording: &dyn Fn(&str) -> bool) -> Plan {
     let mut plan = Plan::default();
-    let mut seen = HashSet::new();
+    let event_by_id: HashMap<&str, &EventRow> = events.iter().map(|e| (e.id.as_str(), e)).collect();
+    let mut seen = HashSet::with_capacity(requested.len());
     for id in requested.iter().filter(|id| seen.insert(id.as_str())) {
-        let Some(e) = events.iter().find(|e| &e.id == id) else {
+        let Some(e) = event_by_id.get(id.as_str()).copied() else {
             plan.skipped_events.push(skip(id, BulkSkipReason::NotFound));
             continue;
         };
@@ -84,13 +88,14 @@ pub(super) fn decide(action: EventBulkAction, requested: &[String], events: &[Ev
     }
 
     let deleted: HashSet<&str> = plan.events.iter().map(String::as_str).collect();
+    let clip_by_id: HashMap<&str, &ClipRow> = clips.iter().map(|c| (c.id.as_str(), c)).collect();
     let wanted: BTreeSet<&str> = events.iter().filter(|e| deleted.contains(e.id.as_str())).filter_map(|e| e.recording_id.as_deref()).collect();
     for rid in wanted {
         if recording(rid) {
             plan.kept_recordings.push(skip(rid, BulkSkipReason::Recording));
             continue;
         }
-        let Some(clip) = clips.iter().find(|c| c.id == rid) else { continue }; // already gone
+        let Some(clip) = clip_by_id.get(rid).copied() else { continue }; // already gone
         if clip.protected {
             plan.kept_recordings.push(skip(rid, BulkSkipReason::Protected));
         } else if clip.event_ids.iter().any(|e| !deleted.contains(e.as_str())) {
@@ -125,11 +130,13 @@ pub(super) async fn apply(s: &AppState, action: EventBulkAction, ids: &[String])
     match action {
         EventBulkAction::Protect | EventBulkAction::Unprotect => {
             let protect = action == EventBulkAction::Protect;
-            for id in &plan.events {
-                set_protected(&s.db, id, protect).await?;
-                done.events += 1;
+            for chunk in plan.events.chunks(PROTECT_CHUNK) {
+                let updated = set_protected_batch(&s.db, chunk, protect).await?;
+                done.events += updated.len() as u32;
                 if protect {
-                    s.exports.on_protected(id).await;
+                    for id in &updated {
+                        s.exports.on_protected(id).await;
+                    }
                 }
             }
         }
@@ -150,22 +157,33 @@ pub(super) async fn apply(s: &AppState, action: EventBulkAction, ids: &[String])
                 }
             }
             let gone = super::repo::delete_many(&s.db, &plan.events).await?;
+            let gone_set: HashSet<&str> = gone.iter().map(String::as_str).collect();
             done.events = gone.len() as u32;
             // Protected or started meanwhile.
-            done.skipped_events.extend(plan.events.iter().filter(|id| !gone.contains(id)).map(|id| skip(id, BulkSkipReason::Protected)));
+            done.skipped_events.extend(plan.events.iter().filter(|id| !gone_set.contains(id.as_str())).map(|id| skip(id, BulkSkipReason::Protected)));
         }
     }
     Ok(done)
 }
 
-/// Same as protecting one event: under its clip's lock.
-async fn set_protected(db: &PgPool, id: &str, protected: bool) -> sqlx::Result<()> {
-    let mut tx = db.begin().await?;
-    if let Some(rid) = super::repo::get(db, id).await?.and_then(|e| e.recording_id) {
-        recordings::lock_clip(&mut tx, &rid).await?;
+/// Protect/unprotect a chunk of events in one transaction: queries and locks
+/// all affected clips on `&mut *tx` in sorted order (never borrowing a second
+/// pool connection while holding `tx`), then runs a single batched `UPDATE`.
+async fn set_protected_batch(db: &PgPool, ids: &[String], protected: bool) -> sqlx::Result<Vec<String>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
     }
-    super::repo::set_protected(&mut *tx, id, protected).await?;
-    tx.commit().await
+    let mut tx = db.begin().await?;
+    let rids: Vec<String> = sqlx::query_scalar("SELECT DISTINCT recording_id FROM events WHERE id = ANY($1) AND recording_id IS NOT NULL ORDER BY recording_id")
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?;
+    for rid in &rids {
+        recordings::lock_clip(&mut tx, rid).await?;
+    }
+    let updated = super::repo::set_protected_many(&mut *tx, ids, protected).await?;
+    tx.commit().await?;
+    Ok(updated)
 }
 
 #[cfg(test)]

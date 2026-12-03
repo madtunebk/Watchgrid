@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use sqlx::PgPool;
 use sqlx::postgres::PgConnectOptions;
+use zeroize::Zeroizing;
 
 pub use archive::EXTENSION;
 pub use auto::start as start_daily;
@@ -30,7 +31,7 @@ pub fn default_path(dir: &Path) -> PathBuf {
 
 /// Write a backup of the database and the master key to `out`.
 pub async fn create(db: &PgPool, key_file: &Path, out: &Path) -> Result<archive::Manifest, String> {
-    let key = std::fs::read(key_file).map_err(|e| format!("cannot read the master key {}: {e}", key_file.display()))?;
+    let key = Zeroizing::new(std::fs::read(key_file).map_err(|e| format!("cannot read the master key {}: {e}", key_file.display()))?);
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
@@ -139,6 +140,7 @@ mod key {
     use std::path::{Path, PathBuf};
 
     use chrono::Utc;
+    use zeroize::Zeroizing;
 
     /// `None`: the key in place is already this one.
     pub struct Staged(Option<PathBuf>);
@@ -172,9 +174,13 @@ mod key {
         let Some(tmp) = staged.0 else { return Ok(None) };
         let mut old = None;
         if key_file.exists() {
-            // A copy of the old key, kept aside (the rename below replaces it).
+            // A private (0600) copy of the old key, kept aside before the
+            // rename replaces it — never uses fs::copy, which creates the
+            // file world-readable before applying permissions.
             let aside = key_file.with_extension(format!("key.replaced-{}", Utc::now().format("%Y%m%d-%H%M%S")));
-            std::fs::copy(key_file, &aside).map_err(err(key_file))?;
+            let prev = Zeroizing::new(std::fs::read(key_file).map_err(err(key_file))?);
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&aside).map_err(err(&aside))?;
+            f.write_all(&prev).and_then(|()| f.sync_all()).map_err(err(&aside))?;
             old = Some(aside);
         }
         std::fs::rename(&tmp, key_file).map_err(err(key_file))?;

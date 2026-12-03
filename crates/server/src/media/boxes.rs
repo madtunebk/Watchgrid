@@ -4,6 +4,23 @@
 
 use super::audio::{AudioTrack, OPUS_TIMESCALE};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxError {
+    UnsupportedCodec,
+    BoxTooLarge,
+}
+
+impl std::fmt::Display for BoxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedCodec => f.write_str("unsupported video codec cannot be muxed"),
+            Self::BoxTooLarge => f.write_str("MP4 box exceeds 32-bit size limit"),
+        }
+    }
+}
+
+impl std::error::Error for BoxError {}
+
 /// Track timescale: RTP video clock.
 pub const TIMESCALE: u32 = 90_000;
 /// Movie timescale (milliseconds).
@@ -75,9 +92,25 @@ impl Writer {
         let start = self.0.len();
         self.u32(0).bytes(kind);
         body(self);
-        let size = (self.0.len() - start) as u32;
+        let size = u32::try_from(self.0.len() - start).unwrap_or(u32::MAX);
         self.patch_u32(start, size);
         self
+    }
+
+    /// Write a fallible box, guarding against 32-bit box size overflow.
+    pub fn try_boxed(&mut self, kind: &[u8; 4], body: impl FnOnce(&mut Self) -> Result<(), BoxError>) -> Result<&mut Self, BoxError> {
+        let start = self.0.len();
+        self.u32(0).bytes(kind);
+        if let Err(e) = body(self) {
+            self.0.truncate(start);
+            return Err(e);
+        }
+        let Ok(size) = u32::try_from(self.0.len() - start) else {
+            self.0.truncate(start);
+            return Err(BoxError::BoxTooLarge);
+        };
+        self.patch_u32(start, size);
+        Ok(self)
     }
 
     /// Full box: version + 24-bit flags.
@@ -85,6 +118,14 @@ impl Writer {
         self.boxed(kind, |w| {
             w.u32((u32::from(version) << 24) | (flags & 0x00ff_ffff));
             body(w);
+        })
+    }
+
+    /// Fallible full box: version + 24-bit flags.
+    pub fn try_full(&mut self, kind: &[u8; 4], version: u8, flags: u32, body: impl FnOnce(&mut Self) -> Result<(), BoxError>) -> Result<&mut Self, BoxError> {
+        self.try_boxed(kind, |w| {
+            w.u32((u32::from(version) << 24) | (flags & 0x00ff_ffff));
+            body(w)
         })
     }
 
@@ -138,19 +179,19 @@ pub struct Trak<'a> {
 
 /// The `moov` box. Fragmented when no track has sample tables: empty
 /// tables plus `mvex`, samples then come in `moof`s.
-pub fn moov(w: &mut Writer, traks: &[Trak<'_>]) {
+pub fn moov(w: &mut Writer, traks: &[Trak<'_>]) -> Result<(), BoxError> {
     let fragmented = traks.iter().all(|t| t.sample_tables.is_none());
-    let movie_ms = |t: &Trak<'_>| t.duration * u64::from(MOVIE_TIMESCALE) / u64::from(t.media.timescale());
+    let movie_ms = |t: &Trak<'_>| t.duration.saturating_mul(u64::from(MOVIE_TIMESCALE)) / u64::from(t.media.timescale());
     // v0 boxes hold 32-bit durations; recordings are capped well below that.
     let clamp = |v: u64| v.min(u64::from(u32::MAX)) as u32;
     let movie_duration = clamp(traks.iter().map(movie_ms).max().unwrap_or(0));
 
-    w.boxed(b"moov", |w| {
+    w.try_boxed(b"moov", |w| {
         w.full(b"mvhd", 0, 0, |w| {
             w.u32(0).u32(0).u32(MOVIE_TIMESCALE).u32(movie_duration).u32(0x0001_0000).u16(0x0100).zeros(10).matrix().zeros(24).u32(AUDIO_TRACK + 1);
         });
         for t in traks {
-            trak(w, t, clamp(movie_ms(t)), clamp(t.duration));
+            trak(w, t, clamp(movie_ms(t)), clamp(t.duration))?;
         }
         if fragmented {
             w.boxed(b"mvex", |w| {
@@ -161,20 +202,22 @@ pub fn moov(w: &mut Writer, traks: &[Trak<'_>]) {
                 }
             });
         }
-    });
+        Ok(())
+    })?;
+    Ok(())
 }
 
-fn trak(w: &mut Writer, t: &Trak<'_>, movie_duration: u32, media_duration: u32) {
+fn trak(w: &mut Writer, t: &Trak<'_>, movie_duration: u32, media_duration: u32) -> Result<(), BoxError> {
     let (width, height, volume) = match t.media {
-        Media::Video(v) => (v.width, v.height, 0),
+        Media::Video(v) => (v.width.min(u32::from(u16::MAX)), v.height.min(u32::from(u16::MAX)), 0),
         Media::Audio(_) => (0, 0, 0x0100),
     };
-    w.boxed(b"trak", |w| {
+    w.try_boxed(b"trak", |w| {
         w.full(b"tkhd", 0, 0x3, |w| {
             w.u32(0).u32(0).u32(t.media.id()).u32(0).u32(movie_duration).zeros(8).u16(0).u16(0).u16(volume).u16(0).matrix();
             w.u32(width << 16).u32(height << 16);
         });
-        w.boxed(b"mdia", |w| {
+        w.try_boxed(b"mdia", |w| {
             w.full(b"mdhd", 0, 0, |w| {
                 w.u32(0).u32(0).u32(t.media.timescale()).u32(media_duration).u16(0x55c4).u16(0); // language "und"
             });
@@ -182,7 +225,7 @@ fn trak(w: &mut Writer, t: &Trak<'_>, movie_duration: u32, media_duration: u32) 
             w.full(b"hdlr", 0, 0, |w| {
                 w.u32(0).bytes(handler).zeros(12).bytes(b"Watchgrid\0");
             });
-            w.boxed(b"minf", |w| {
+            w.try_boxed(b"minf", |w| {
                 match t.media {
                     Media::Video(_) => w.full(b"vmhd", 0, 1, |w| {
                         w.zeros(8);
@@ -196,19 +239,24 @@ fn trak(w: &mut Writer, t: &Trak<'_>, movie_duration: u32, media_duration: u32) 
                         w.u32(1).full(b"url ", 0, 1, |_| {});
                     });
                 });
-                w.boxed(b"stbl", |w| {
+                w.try_boxed(b"stbl", |w| {
                     match t.media {
-                        Media::Video(v) => stsd(w, v),
+                        Media::Video(v) => stsd(w, v)?,
                         Media::Audio(a) => stsd_opus(w, a),
                     }
                     match t.sample_tables {
                         Some(tables) => tables(w),
                         None => empty_sample_tables(w),
                     }
-                });
-            });
-        });
-    });
+                    Ok(())
+                })?;
+                Ok(())
+            })?;
+            Ok(())
+        })?;
+        Ok(())
+    })?;
+    Ok(())
 }
 
 /// `Opus` sample entry with its `dOps` box (Opus in ISO BMFF, 4.3).
@@ -226,23 +274,30 @@ fn stsd_opus(w: &mut Writer, a: &AudioTrack) {
     });
 }
 
-fn stsd(w: &mut Writer, t: &VideoTrack) {
+fn stsd(w: &mut Writer, t: &VideoTrack) -> Result<(), BoxError> {
     let (entry, config) = match t.codec {
         VideoCodec::H264 => (b"avc1", b"avcC"),
         VideoCodec::H265 => (b"hvc1", b"hvcC"),
-        VideoCodec::Unsupported => panic!("unsupported video codec cannot be muxed"),
+        VideoCodec::Unsupported => return Err(BoxError::UnsupportedCodec),
     };
-    w.full(b"stsd", 0, 0, |w| {
-        w.u32(1).boxed(entry, |w| {
+    w.try_full(b"stsd", 0, 0, |w| {
+        w.u32(1);
+        w.try_boxed(entry, |w| {
             w.zeros(6).u16(1); // reserved, data_reference_index
-            w.zeros(16).u16(t.width as u16).u16(t.height as u16);
+            w.zeros(16)
+                .u16(t.width.min(u32::from(u16::MAX)) as u16)
+                .u16(t.height.min(u32::from(u16::MAX)) as u16);
             w.u32(0x0048_0000).u32(0x0048_0000).u32(0).u16(1);
             w.zeros(32).u16(0x0018).u16(0xffff);
-            w.boxed(config, |w| {
+            w.try_boxed(config, |w| {
                 w.bytes(&t.decoder_config);
-            });
-        });
-    });
+                Ok(())
+            })?;
+            Ok(())
+        })?;
+        Ok(())
+    })?;
+    Ok(())
 }
 
 fn empty_sample_tables(w: &mut Writer) {
@@ -286,5 +341,19 @@ pub mod test_util {
 
     pub fn u32_at(buf: &[u8], at: usize) -> u32 {
         u32::from_be_bytes(buf[at..at + 4].try_into().unwrap())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_codec_returns_error_instead_of_panicking() {
+        let track = VideoTrack { codec: VideoCodec::Unsupported, width: 640, height: 360, decoder_config: Vec::new() };
+        let mut w = Writer::new();
+        let err = moov(&mut w, &[Trak { media: Media::Video(&track), duration: 0, sample_tables: None }]).unwrap_err();
+        assert_eq!(err, BoxError::UnsupportedCodec);
+        assert_eq!(w.len(), 0, "failed box rolls back partial bytes");
     }
 }

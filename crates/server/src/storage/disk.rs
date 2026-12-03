@@ -20,10 +20,17 @@ pub fn space(path: &Path) -> std::io::Result<DiskSpace> {
     if unsafe { libc::statvfs(c_path.as_ptr(), &mut s) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let unit = s.f_frsize as u64;
-    let total = s.f_blocks as u64 * unit;
-    let all_free = s.f_bfree as u64 * unit;
-    Ok(DiskSpace { total, used: total.saturating_sub(all_free), free: s.f_bavail as u64 * unit })
+    // Some FUSE/network filesystems leave f_frsize == 0 and put the block
+    // size in f_bsize; if total is still 0, capacity is unknown (never
+    // report free == 0, which would make retention wipe recordings).
+    let unit = if s.f_frsize > 0 { s.f_frsize as u64 } else { s.f_bsize as u64 };
+    let total = (s.f_blocks as u64).saturating_mul(unit);
+    if total == 0 {
+        return Err(std::io::Error::other("filesystem reports zero total capacity"));
+    }
+    let all_free = (s.f_bfree as u64).saturating_mul(unit);
+    let free = (s.f_bavail as u64).saturating_mul(unit);
+    Ok(DiskSpace { total, used: total.saturating_sub(all_free), free })
 }
 
 /// Whether this process may write in `dir` (a permission check, no file is

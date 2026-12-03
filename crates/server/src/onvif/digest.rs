@@ -104,7 +104,7 @@ impl Challenge {
         } else {
             self.hash(&format!("{ha1}:{}:{ha2}", self.nonce))
         };
-        let q = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let q = |s: &str| s.replace(['\r', '\n'], "").replace('\\', "\\\\").replace('"', "\\\"");
         let mut h = format!(r#"Digest username="{}", realm="{}", nonce="{}", uri="{}", response="{response}""#, q(username), q(&self.realm), q(&self.nonce), q(uri));
         if self.algorithm == Algorithm::Sha256 {
             h.push_str(", algorithm=SHA-256");

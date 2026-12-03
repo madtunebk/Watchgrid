@@ -5,6 +5,11 @@
 
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+/// Bounds on untrusted MP4 box/sample sizes so a corrupt file cannot OOM-abort the server.
+const MAX_MOOV_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SAMPLES: usize = 4_000_000;
+const MAX_SAMPLE_BYTES: u32 = 64 * 1024 * 1024;
+
 /// One video frame in the file.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sample {
@@ -92,6 +97,9 @@ pub fn parse_moov(moov: &[u8]) -> Result<VideoIndex, String> {
 
     let stsz = table(b"stsz").ok_or("no stsz")?;
     let (fixed, count) = (u32_at(stsz, 4).ok_or("bad stsz")?, u32_at(stsz, 8).ok_or("bad stsz")? as usize);
+    if count > MAX_SAMPLES {
+        return Err("too many samples in stsz".into());
+    }
     let sizes: Vec<u32> = if fixed != 0 { vec![fixed; count] } else { (0..count).map(|i| u32_at(stsz, 12 + i * 4)).collect::<Option<_>>().ok_or("bad stsz")? };
 
     let chunk_offsets: Vec<u64> = if let Some(co64) = table(b"co64") {
@@ -123,15 +131,19 @@ pub fn parse_moov(moov: &[u8]) -> Result<VideoIndex, String> {
         return Err("sample tables disagree".into());
     }
 
-    // stts: runs of (count, duration).
+    // stts: runs of (count, duration), capped to `count` samples total.
     let stts = table(b"stts").ok_or("no stts")?;
     let mut times = Vec::with_capacity(count);
     let mut t = 0u64;
     for i in 0..u32_at(stts, 4).ok_or("bad stts")? as usize {
         let (n, d) = (u32_at(stts, 8 + i * 8).ok_or("bad stts")?, u32_at(stts, 12 + i * 8).ok_or("bad stts")?);
-        for _ in 0..n {
+        let take = (n as usize).min(count.saturating_sub(times.len()));
+        for _ in 0..take {
             times.push(t);
-            t += u64::from(d);
+            t = t.saturating_add(u64::from(d));
+        }
+        if times.len() >= count {
+            break;
         }
     }
     // No stss: every frame is a keyframe.
@@ -166,11 +178,15 @@ pub async fn read_index(path: &std::path::Path) -> Result<VideoIndex, String> {
             }
             n => (8, u64::from(n)),
         };
-        if size < header_len || at + size > len {
+        if size < header_len || at.checked_add(size).is_none_or(|end| end > len) {
             break;
         }
         if &header[4..8] == b"moov" {
-            let mut moov = vec![0u8; (size - header_len) as usize];
+            let payload_len = size - header_len;
+            if payload_len > MAX_MOOV_BYTES {
+                return Err("moov box exceeds size limit".into());
+            }
+            let mut moov = vec![0u8; payload_len as usize];
             f.seek(std::io::SeekFrom::Start(at + header_len)).await.map_err(|e| e.to_string())?;
             f.read_exact(&mut moov).await.map_err(|e| e.to_string())?;
             return parse_moov(&moov);
@@ -182,6 +198,9 @@ pub async fn read_index(path: &std::path::Path) -> Result<VideoIndex, String> {
 
 /// Read one frame's bytes.
 pub async fn read_sample(path: &std::path::Path, s: Sample) -> Result<Vec<u8>, String> {
+    if s.size > MAX_SAMPLE_BYTES {
+        return Err("sample exceeds size limit".into());
+    }
     let mut f = tokio::fs::File::open(path).await.map_err(|e| e.to_string())?;
     f.seek(std::io::SeekFrom::Start(s.offset)).await.map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; s.size as usize];
@@ -207,7 +226,7 @@ mod tests {
         let size = mdat_size(file.len() as u64 - start.data_start);
         file[at..at + 8].copy_from_slice(&size.to_be_bytes());
         let track = VideoTrack { codec: crate::media::VideoCodec::H264, width: 640, height: 360, decoder_config: vec![1, 0x64, 0, 0x1e, 0xff, 0xe1, 0, 1, 0x67, 1, 0, 1, 0x68] };
-        file.extend(moov(&track, &table, None));
+        file.extend(moov(&track, &table, None).unwrap());
         file
     }
 

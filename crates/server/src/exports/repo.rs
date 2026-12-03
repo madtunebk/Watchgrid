@@ -182,7 +182,7 @@ pub async fn active_jobs(db: &PgPool) -> sqlx::Result<Vec<ExportJob>> {
         "SELECT {JOB_COLUMNS},
                 (SELECT r.camera_id FROM recordings r WHERE r.id = export_jobs.recording_id),
                 (SELECT r.start_time FROM recordings r WHERE r.id = export_jobs.recording_id)
-         FROM export_jobs WHERE state IN ('queued', 'uploading') ORDER BY created_at, id"
+         FROM export_jobs WHERE state IN ('queued', 'uploading') ORDER BY created_at, id LIMIT 500"
     ))
     .fetch_all(db)
     .await?;
@@ -199,6 +199,26 @@ pub async fn cancel_queued(db: &PgPool, id: &str) -> sqlx::Result<bool> {
         .execute(db)
         .await?;
     Ok(done.rows_affected() > 0)
+}
+
+/// Mark an in-flight upload cancelled so completion/retry cannot overwrite it.
+pub async fn cancel_uploading(db: &PgPool, id: &str) -> sqlx::Result<bool> {
+    let done = sqlx::query("UPDATE export_jobs SET state = 'failed', message = 'Cancelled', retry_at = NULL, updated_at = now() WHERE id = $1 AND state = 'uploading'")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Cancel all queued/uploading jobs for a target before it is deleted.
+pub async fn cancel_target_jobs(db: &PgPool, target_id: &str) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar(
+        "UPDATE export_jobs SET state = 'failed', message = 'Destination deleted', retry_at = NULL, updated_at = now()
+         WHERE target_id = $1 AND state IN ('queued', 'uploading') RETURNING id",
+    )
+    .bind(target_id)
+    .fetch_all(db)
+    .await
 }
 
 const JOB_COLUMNS: &str = "id, event_id, target_id, state, bytes_total, bytes_done, link, message, created_at";
@@ -259,7 +279,10 @@ pub async fn job_finished(db: &PgPool, id: &str, result: &Result<String, String>
         Ok(link) => ("done", Some(link.as_str()), None),
         Err(e) => ("failed", None, Some(e.as_str())),
     };
-    sqlx::query("UPDATE export_jobs SET state = $2, link = $3, message = $4, bytes_done = CASE WHEN $2 = 'done' THEN bytes_total ELSE bytes_done END, updated_at = now() WHERE id = $1")
+    sqlx::query(
+        "UPDATE export_jobs SET state = $2, link = $3, message = $4, bytes_done = CASE WHEN $2 = 'done' THEN bytes_total ELSE bytes_done END, updated_at = now()
+         WHERE id = $1 AND state IN ('queued', 'uploading')",
+    )
         .bind(id)
         .bind(state)
         .bind(link)
@@ -275,8 +298,12 @@ pub async fn job_attempts(db: &PgPool, id: &str) -> sqlx::Result<i32> {
 }
 
 /// Back in the queue, due at `at`; the error stays visible meanwhile.
+/// Guarded so a cancelled/finished job is never reactivated.
 pub async fn job_retry_later(db: &PgPool, id: &str, message: &str, at: DateTime<Utc>) -> sqlx::Result<()> {
-    sqlx::query("UPDATE export_jobs SET state = 'queued', bytes_done = 0, attempts = attempts + 1, message = $2, retry_at = $3, updated_at = now() WHERE id = $1")
+    sqlx::query(
+        "UPDATE export_jobs SET state = 'queued', bytes_done = 0, attempts = attempts + 1, message = $2, retry_at = $3, updated_at = now()
+         WHERE id = $1 AND state IN ('queued', 'uploading')",
+    )
         .bind(id)
         .bind(message)
         .bind(at)

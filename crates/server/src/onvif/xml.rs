@@ -82,8 +82,7 @@ pub fn topics(xml: &str) -> Vec<String> {
     let mut stack: Vec<String> = Vec::new();
     let mut in_set = false;
     let mut out = Vec::new();
-    loop {
-        let Ok(ev) = r.read_event() else { break };
+    while let Ok(ev) = r.read_event() {
         match ev {
             Event::Start(e) if !in_set => {
                 if local(e.name().as_ref()) == b"TopicSet" {

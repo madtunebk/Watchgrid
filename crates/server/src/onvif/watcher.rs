@@ -17,6 +17,7 @@ use super::{Notification, topics};
 use crate::bus::{Bus, BusEvent};
 use crate::cameras;
 use crate::credentials::CredentialStore;
+#[cfg(test)]
 use crate::live::LiveRegistry;
 use crate::motion::{Detections as Combined, Source};
 
@@ -248,7 +249,7 @@ async fn run(deps: Deps, id: String, open: Open, mut stop: Stop) {
                 if delivered.is_some_and(|d| d >= STABLE) {
                     attempt = 0;
                 }
-                sub.unsubscribe().await;
+                let _ = tokio::time::timeout(UNSUBSCRIBE_LIMIT, sub.unsubscribe()).await;
                 reason
             }
         };

@@ -18,12 +18,12 @@ fn input(name: &str) -> CameraInput {
         description: String::new(),
         location: "Entrance".into(),
         enabled: true,
-        host: "192.168.1.26".into(),
+        host: "192.168.1.100".into(),
         username: "admin".into(),
         password: Some("hunter2".into()),
-        main_stream_url: "rtsp://192.168.1.26:554/stream1".into(),
+        main_stream_url: "rtsp://192.168.1.100:554/stream1".into(),
         sub_stream_url: None,
-        onvif: Some(OnvifConfig { url: "http://192.168.1.26/onvif/device_service".into(), username: "admin".into(), password: Some("onvifpw".into()) }),
+        onvif: Some(OnvifConfig { url: "http://192.168.1.100/onvif/device_service".into(), username: "admin".into(), password: Some("onvifpw".into()) }),
         recording: RecordingSettings::default(),
         motion: MotionSettings::default(),
     }
@@ -53,8 +53,8 @@ async fn secrets_are_encrypted_and_never_returned(db: PgPool) {
     let (pw, onvif_pw) = stored_secrets(&db, &cam.id).await;
     let (pw, onvif_pw) = (pw.unwrap(), onvif_pw.unwrap());
     assert!(!pw.windows(7).any(|w| w == b"hunter2"), "password must not be stored in plaintext");
-    assert_eq!(s.credentials.open("camera:cam-front-door:password", &pw).unwrap(), b"hunter2");
-    assert_eq!(s.credentials.open("camera:cam-front-door:onvif-password", &onvif_pw).unwrap(), b"onvifpw");
+    assert_eq!(s.credentials.open("camera:cam-front-door:password", &pw).unwrap().as_slice(), b"hunter2");
+    assert_eq!(s.credentials.open("camera:cam-front-door:onvif-password", &onvif_pw).unwrap().as_slice(), b"onvifpw");
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -116,27 +116,27 @@ async fn credentials_in_urls_are_moved_out_and_encrypted(db: PgPool) {
     let mut i = input("Ezviz");
     i.username = String::new();
     i.password = None;
-    i.main_stream_url = "rtsp://admin:urlpass@192.168.1.26:554/Streaming/Channels/101".into();
-    i.sub_stream_url = Some("rtsp://admin:urlpass@192.168.1.26:554/Streaming/Channels/102".into());
+    i.main_stream_url = "rtsp://admin:urlpass@192.168.1.100:554/Streaming/Channels/101".into();
+    i.sub_stream_url = Some("rtsp://admin:urlpass@192.168.1.100:554/Streaming/Channels/102".into());
     let cam = service::create(&s, i).await.unwrap();
 
-    assert_eq!(cam.main_stream.url, "rtsp://192.168.1.26:554/Streaming/Channels/101");
-    assert_eq!(cam.sub_stream.as_ref().unwrap().url, "rtsp://192.168.1.26:554/Streaming/Channels/102");
+    assert_eq!(cam.main_stream.url, "rtsp://192.168.1.100:554/Streaming/Channels/101");
+    assert_eq!(cam.sub_stream.as_ref().unwrap().url, "rtsp://192.168.1.100:554/Streaming/Channels/102");
     assert_eq!(cam.username, "admin");
     let row: (String, Option<String>) = sqlx::query_as("SELECT main_stream_url, sub_stream_url FROM cameras WHERE id = $1").bind(&cam.id).fetch_one(&db).await.unwrap();
     assert!(!row.0.contains("urlpass") && !row.1.unwrap().contains("urlpass"), "no password left in stored URLs");
     let (pw, _) = stored_secrets(&db, &cam.id).await;
-    assert_eq!(s.credentials.open(&format!("camera:{}:password", cam.id), &pw.unwrap()).unwrap(), b"urlpass");
+    assert_eq!(s.credentials.open(&format!("camera:{}:password", cam.id), &pw.unwrap()).unwrap().as_slice(), b"urlpass");
 }
 
 #[sqlx::test(migrations = "./migrations")]
 async fn entered_password_wins_over_url_password(db: PgPool) {
     let s = state(db.clone());
     let mut i = input("Ezviz");
-    i.main_stream_url = "rtsp://admin:urlpass@192.168.1.26/live".into();
+    i.main_stream_url = "rtsp://admin:urlpass@192.168.1.100/live".into();
     let cam = service::create(&s, i).await.unwrap();
     let (pw, _) = stored_secrets(&db, &cam.id).await;
-    assert_eq!(s.credentials.open(&format!("camera:{}:password", cam.id), &pw.unwrap()).unwrap(), b"hunter2");
+    assert_eq!(s.credentials.open(&format!("camera:{}:password", cam.id), &pw.unwrap()).unwrap().as_slice(), b"hunter2");
 }
 
 #[sqlx::test(migrations = "./migrations")]

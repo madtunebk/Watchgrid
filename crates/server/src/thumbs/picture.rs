@@ -16,14 +16,13 @@ pub fn jpeg(avcc: &[u8], frame: &[u8], max_width: usize) -> Result<Vec<u8>, Stri
     let data = annex_b(frame).ok_or("malformed frame")?;
     let mut decoder = Decoder::new().map_err(|e| format!("cannot create the H.264 decoder: {e}"))?;
     decoder.decode(&params).map_err(|e| format!("bad H.264 parameters: {e}"))?;
-    let rgb_and_size = match decoder.decode(&data).map_err(|e| e.to_string())? {
-        Some(p) => scale(&p, max_width),
+    let (rgb, w, h) = match decoder.decode(&data).map_err(|e| e.to_string())? {
+        Some(p) => scale(&p, max_width)?,
         None => {
             let rest = decoder.flush_remaining().map_err(|e| e.to_string())?;
-            scale(rest.first().ok_or("the frame produced no picture")?, max_width)
+            scale(rest.first().ok_or("the frame produced no picture")?, max_width)?
         }
     };
-    let (rgb, w, h) = rgb_and_size;
     encode(&rgb, w, h)
 }
 
@@ -42,27 +41,39 @@ fn rgb(y: f32, u: f32, v: f32) -> [u8; 3] {
 }
 
 /// Downscale to at most `max_width` (keeping the aspect ratio) as RGB.
-fn scale(p: &impl YUVSource, max_width: usize) -> (Vec<u8>, usize, usize) {
+fn scale(p: &impl YUVSource, max_width: usize) -> Result<(Vec<u8>, usize, usize), String> {
     let (sw, sh) = p.dimensions();
+    if sw == 0 || sh == 0 {
+        return Err("decoder returned an empty picture".into());
+    }
     let (ys, us, vs) = p.strides();
     let (y, u, v) = (p.y(), p.u(), p.v());
+    let y_need = (sh - 1).saturating_mul(ys).saturating_add(sw);
+    let cw = sw.div_ceil(2);
+    let ch = sh.div_ceil(2);
+    let u_need = ch.saturating_sub(1).saturating_mul(us).saturating_add(cw);
+    let v_need = ch.saturating_sub(1).saturating_mul(vs).saturating_add(cw);
+    if ys < sw || y.len() < y_need || u.len() < u_need || v.len() < v_need {
+        return Err("decoder returned truncated YUV planes".into());
+    }
     let w = max_width.min(sw).max(1);
     let h = (sh * w / sw).max(1);
     let mut out = Vec::with_capacity(w * h * 3);
     for oy in 0..h {
-        let (y0, y1) = (oy * sh / h, ((oy + 1) * sh / h).max(oy * sh / h + 1));
+        let (y0, y1) = (oy * sh / h, ((oy + 1) * sh / h).max(oy * sh / h + 1).min(sh));
         for ox in 0..w {
-            let (x0, x1) = (ox * sw / w, ((ox + 1) * sw / w).max(ox * sw / w + 1));
+            let (x0, x1) = (ox * sw / w, ((ox + 1) * sw / w).max(ox * sw / w + 1).min(sw));
             let mut sum = 0u32;
             for sy in y0..y1 {
                 sum += y[sy * ys + x0..sy * ys + x1].iter().map(|&b| u32::from(b)).sum::<u32>();
             }
-            let luma = sum as f32 / ((y1 - y0) * (x1 - x0)) as f32;
-            let (cx, cy) = ((x0 + x1) / 4, (y0 + y1) / 4);
+            let luma = sum as f32 / ((y1 - y0) * (x1 - x0)).max(1) as f32;
+            let cx = ((x0 + x1) / 4).min(cw.saturating_sub(1));
+            let cy = ((y0 + y1) / 4).min(ch.saturating_sub(1));
             out.extend(rgb(luma, f32::from(u[cy * us + cx]), f32::from(v[cy * vs + cx])));
         }
     }
-    (out, w, h)
+    Ok((out, w, h))
 }
 
 #[cfg(test)]

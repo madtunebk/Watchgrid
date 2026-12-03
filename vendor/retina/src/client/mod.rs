@@ -1021,6 +1021,9 @@ impl State for Described {}
 enum KeepaliveState {
     Idle,
     Flushing { cseq: u32, method: KeepaliveMethod },
+    /// [watchgrid patch] Response already arrived while flushing; finish
+    /// flushing the sink before returning to `Idle`.
+    FlushingDone { cseq: u32 },
     Waiting { cseq: u32, method: KeepaliveMethod },
 }
 
@@ -1158,6 +1161,13 @@ enum SessionFlag {
     /// Set if an `OPTIONS` request has completed and advertised supported for
     /// `GET_PARAMETER`.
     GetParameterSupported = 0x10,
+
+    /// [watchgrid patch] Set if `SET_PARAMETER` was rejected by the server,
+    /// so later `OPTIONS` responses do not re-enable it and oscillate.
+    SetParameterRejected = 0x20,
+
+    /// [watchgrid patch] Set if `GET_PARAMETER` was rejected by the server.
+    GetParameterRejected = 0x40,
 }
 
 impl RtspConnection {
@@ -2125,6 +2135,17 @@ impl Session<Playing> {
                     format!("Unable to write keepalive {cseq} within {keepalive_interval:?}",),
                 ),
             }),
+            KeepaliveState::FlushingDone { cseq } => match conn.inner.poll_flush_unpin(cx) {
+                Poll::Ready(Ok(())) => *inner.keepalive_state = KeepaliveState::Idle,
+                Poll::Ready(Err(e)) => bail!(e),
+                Poll::Pending => bail!(ErrorInt::WriteError {
+                    conn_ctx: *conn.inner.ctx(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("Unable to finish flushing keepalive {cseq} within {keepalive_interval:?}"),
+                    ),
+                }),
+            },
             KeepaliveState::Waiting { cseq, .. } => bail!(ErrorInt::RtspReadError {
                 conn_ctx: *conn.inner.ctx(),
                 msg_ctx: conn.inner.eof_ctx(),
@@ -2222,11 +2243,17 @@ impl Session<Playing> {
                 if !response.status_code.is_success() {
                     warn!("keepalive failed with {:?}", response.status_code);
                     // [watchgrid patch] Some cameras advertise SET_PARAMETER /
-                    // GET_PARAMETER but reject them (400). Fall back to OPTIONS,
-                    // which they accept, so the session keeps being refreshed.
+                    // GET_PARAMETER but reject them (400). Fall back to OPTIONS
+                    // and remember the rejection so OPTIONS doesn't re-enable it.
                     match method {
-                        KeepaliveMethod::SetParameter => *inner.flags &= !(SessionFlag::SetParameterSupported as u8),
-                        KeepaliveMethod::GetParameter => *inner.flags &= !(SessionFlag::GetParameterSupported as u8),
+                        KeepaliveMethod::SetParameter => {
+                            *inner.flags &= !(SessionFlag::SetParameterSupported as u8);
+                            *inner.flags |= SessionFlag::SetParameterRejected as u8;
+                        }
+                        KeepaliveMethod::GetParameter => {
+                            *inner.flags &= !(SessionFlag::GetParameterSupported as u8);
+                            *inner.flags |= SessionFlag::GetParameterRejected as u8;
+                        }
                         KeepaliveMethod::Options => {}
                     }
                 } else {
@@ -2234,10 +2261,14 @@ impl Session<Playing> {
                     if matches!(method, KeepaliveMethod::Options) {
                         match parse::parse_options(&response) {
                             Ok(r) => {
-                                if r.set_parameter_supported {
+                                if r.set_parameter_supported
+                                    && (*inner.flags & (SessionFlag::SetParameterRejected as u8)) == 0
+                                {
                                     *inner.flags |= SessionFlag::SetParameterSupported as u8;
                                 }
-                                if r.get_parameter_supported {
+                                if r.get_parameter_supported
+                                    && (*inner.flags & (SessionFlag::GetParameterRejected as u8)) == 0
+                                {
                                     *inner.flags |= SessionFlag::GetParameterSupported as u8;
                                 }
                             }
@@ -2247,7 +2278,10 @@ impl Session<Playing> {
                         }
                     }
                 }
-                *inner.keepalive_state = KeepaliveState::Idle;
+                *inner.keepalive_state = match inner.keepalive_state {
+                    KeepaliveState::Flushing { cseq, .. } => KeepaliveState::FlushingDone { cseq: *cseq },
+                    _ => KeepaliveState::Idle,
+                };
                 return Ok(());
             }
             _ => {}
@@ -2646,14 +2680,24 @@ impl Session<Playing> {
             }
 
             // Then finish flushing the current keepalive if necessary.
-            if let KeepaliveState::Flushing { cseq, method } = self.0.keepalive_state {
-                match self.0.conn.as_mut().unwrap().inner.poll_flush_unpin(cx) {
-                    Poll::Ready(Ok(())) => {
-                        self.0.keepalive_state = KeepaliveState::Waiting { cseq, method }
+            match self.0.keepalive_state {
+                KeepaliveState::Flushing { cseq, method } => {
+                    match self.0.conn.as_mut().unwrap().inner.poll_flush_unpin(cx) {
+                        Poll::Ready(Ok(())) => {
+                            self.0.keepalive_state = KeepaliveState::Waiting { cseq, method }
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(Error(Arc::new(e))))),
+                        Poll::Pending => {}
                     }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(Error(Arc::new(e))))),
-                    Poll::Pending => {}
                 }
+                KeepaliveState::FlushingDone { .. } => {
+                    match self.0.conn.as_mut().unwrap().inner.poll_flush_unpin(cx) {
+                        Poll::Ready(Ok(())) => self.0.keepalive_state = KeepaliveState::Idle,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(Error(Arc::new(e))))),
+                        Poll::Pending => {}
+                    }
+                }
+                KeepaliveState::Idle | KeepaliveState::Waiting { .. } => {}
             }
 
             // Nothing to do. The poll calls above have already registered cx as necessary.

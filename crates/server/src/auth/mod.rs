@@ -15,10 +15,13 @@ mod routes;
 mod sessions;
 mod tokens;
 mod users;
+mod ws_sessions;
 
-pub use guard::{CurrentUser, require_session};
+pub use guard::{CurrentUser, require_admin, require_session};
 pub use limiter::LoginLimiter;
 pub use routes::router;
+pub use sessions::is_active as session_is_active;
+pub use ws_sessions::{WsGuard, WsKind, WsRegistry, check_origin as check_ws_origin};
 
 /// Name of the session cookie.
 pub const COOKIE: &str = "wg_session";
