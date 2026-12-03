@@ -79,10 +79,8 @@ async fn media(State(s): State<AppState>, Path(id): Path<String>, req: Request) 
         return Ok(super::live_media::serve(snapshot, req.headers()).await);
     };
     let file = s.recording_files.resolve(root.as_deref(), &relative).ok_or_else(|| ApiError::internal(format!("unsafe recording path for {id}")))?;
-    match ServeFile::new(file).oneshot(req).await {
-        Ok(resp) => Ok(resp.into_response()),
-        Err(e) => Err(ApiError::internal(e)),
-    }
+    let Ok(resp) = ServeFile::new(file).oneshot(req).await;
+    Ok(resp.into_response())
 }
 
 #[derive(Deserialize)]
